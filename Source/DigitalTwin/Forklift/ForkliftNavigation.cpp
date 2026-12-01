@@ -179,6 +179,8 @@ void AAutomatedForklift::GetNavigationDiagnosticLines(TArray<FString>& OutLines)
 	OutLines.Add(FString::Printf(TEXT("상태 / 정지 이유: %s"), *NavigationStatus));
 	OutLines.Add(FString::Printf(TEXT("공장 안전: %s"), *SafetyInterlockStatus));
 	OutLines.Add(FleetId != INDEX_NONE ? FString::Printf(TEXT("차량 ID F-%02d | 편대 %s"), FleetId + 1, FleetManager.IsValid() ? TEXT("관제 연결") : TEXT("단독")) : TEXT("차량 ID: 미등록"));
+	if (!FleetOperationStatus.IsEmpty() && FleetOperationStatus != TEXT("대기"))
+		OutLines.Add(FString::Printf(TEXT("편대 작업: %s"), *FleetOperationStatus));
 }
 
 void AAutomatedForklift::SetFleetIdentity(int32 InFleetId, AForkliftFleetManager* InManager)
@@ -203,6 +205,12 @@ void AAutomatedForklift::ToggleFleetOperation()
 		NavigationStatus = TEXT("편대 관제기를 찾을 수 없습니다");
 		UE_LOG(LogTemp, Warning, TEXT("[FORKLIFT_FLEET] No fleet manager registered for %s."), *GetName());
 	}
+}
+
+void AAutomatedForklift::StopFleetWork()
+{
+	CancelAutoPickup(TEXT("편대 작업 중단"), false);
+	StopNavigation();
 }
 
 bool AAutomatedForklift::TryNavigationBackOut(const FString& Reason)
@@ -289,8 +297,21 @@ bool AAutomatedForklift::SetNavigationGoalFromMapScreen(FVector2D ScreenPosition
 
 bool AAutomatedForklift::IsWorkStationRegistered(int32 Index) const
 {
+	if (Index < 0 || Index >= WorkStationCount) return false;
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	return Slam && WorkStations[Index].MapGeneration == Slam->GetMapGeneration();
+}
+
+bool AAutomatedForklift::GetWorkStationSlotDeck(int32 Index, int32 Slot, FBox& OutDeck) const
+{
+	OutDeck.Init();
+	if (!IsWorkStationRegistered(Index) || Slot < 0 || Slot >= RackSlotCount) return false;
+	const int32 Tier = Slot / RackBayCount;
+	const int32 Bay = Slot % RackBayCount;
+	const TOptional<FBox>& Deck = Tier == 0 ? RackBayDecks[Index][Bay] : RackUpperDecks[Index][Bay][Tier - 1];
+	if (!Deck.IsSet() || !Deck->IsValid) return false;
+	OutDeck = Deck.GetValue();
+	return true;
 }
 
 void AAutomatedForklift::UpdateWorkStationSign(int32 Index, const FVector& Position, const FRotator& Heading)
@@ -371,7 +392,14 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 		}
 	}
 	ActiveRackSlot = Slot;
-	SetNavigationGoalInMap(Slot == INDEX_NONE ? Station.Position : RackApproach.Position, Index);
+	const bool bGoalAccepted = SetNavigationGoalInMap(Slot == INDEX_NONE ? Station.Position : RackApproach.Position, Index);
+	// A loaded player delivery to D-20 reserves that slot and dispatches the
+	// separate patrol forklifts to other stocked slots.
+	if (bGoalAccepted && HasNavigationGoal() && Index == 3 && Slot == 19 && HasSupportedPallet())
+	{
+		if (AForkliftFleetManager* Manager = FleetManager.Get())
+			Manager->NotifyPlayerDeliveryOrder(this, Index, Slot);
+	}
 	UE_LOG(LogTemp, Log, TEXT("Work station %d: %s"), Index, *NavigationStatus);
 }
 
@@ -828,6 +856,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		if (bNavigationGoalIsManual)
 		{
 			const int32 ArrivedStation = ActiveWorkStation;
+			const int32 ArrivedRackSlot = ActiveRackSlot;
 			if (ArrivedStation != INDEX_NONE)
 			{
 				const float HeadingError = FMath::UnwindRadians(ActiveRackSlot == INDEX_NONE ? WorkStations[ArrivedStation].Heading - GetNavigationHeading(*S) : RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw));
@@ -853,6 +882,11 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 			}
 			else if (bCarryingLoad && !SupportedLoadActors.IsEmpty()) BeginTransportUnload(ArrivedStation);
 			else NavigationStatus = ArrivedStation != INDEX_NONE ? FString::Printf(TEXT("%s 선반 앞 도착"), *WorkStationLabel(ArrivedStation)) : TEXT("지정한 목표 위치에 도착했습니다");
+			if (ArrivedRackSlot != INDEX_NONE)
+			{
+				if (AForkliftFleetManager* Manager = FleetManager.Get())
+					Manager->NotifyStationArrival(this, ArrivedStation, ArrivedRackSlot);
+			}
 			return;
 		}
 		ExplorationVisited.Add(NavigationGoal);

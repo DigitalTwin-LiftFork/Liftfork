@@ -486,14 +486,18 @@ public:
 	int32 GetSelectedWorkStation() const { return HasPendingWorkStation() ? PendingWorkStation : ActiveWorkStation; }
 	bool IsWorkStationRegistered(int32 Index) const;
 	FVector2D GetWorkStationPosition(int32 Index) const { return WorkStations[Index].Position; }
+	bool GetWorkStationSlotDeck(int32 Index, int32 Slot, FBox& OutDeck) const;
+	bool HasSupportedPallet() const { return bIsLoaded || CarriedPallet != nullptr || !SupportedLoadActors.IsEmpty(); }
+	bool IsRackHeightAlignmentActive() const { return RackHeightTarget.IsSet(); }
 	void ToggleNavigation();
 	void StopNavigation();
 	/** Fleet controls: set by the manager when this vehicle joins the fleet. */
 	void SetFleetIdentity(int32 InFleetId, AForkliftFleetManager* InManager);
-	void SetFleetOperationMessage(const FString& Message) { NavigationStatus = Message; }
+	void SetFleetOperationMessage(const FString& Message) { FleetOperationStatus = Message; }
 	int32 GetFleetId() const { return FleetId; }
 	bool TryFleetDeadlockYield(const FString& Reason);
 	void ToggleFleetOperation();
+	void StopFleetWork();
 	const FString& GetNavigationStatus() const { return NavigationStatus; }
 	void GetNavigationDiagnosticLines(TArray<FString>& OutLines) const;
 	const TArray<FVector2D>& GetNavigationRoute() const { return NavigationRoute; }
@@ -573,6 +577,7 @@ private:
 	float NavigationReplanTime = 0.f, NavigationProgressTime = 0.f;
 	FString NavigationStatus = TEXT("하단 랜덤 순찰 시작 버튼을 누르세요");
 	UPROPERTY(VisibleAnywhere, Category="Fleet") int32 FleetId = INDEX_NONE;
+	UPROPERTY(VisibleAnywhere, Category="Fleet") FString FleetOperationStatus = TEXT("대기");
 	TWeakObjectPtr<AForkliftFleetManager> FleetManager;
 	float DriveInput = 0.f, SteerInput = 0.f, LiftInput = 0.f, ReachInput = 0.f, SideShiftInput = 0.f;
 	/** Automatic commands deliberately use a separate channel. Axis bindings invoke

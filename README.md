@@ -38,6 +38,6 @@ UE 5.8과 C++ 빌드 환경이 필요합니다. Git LFS 파일을 내려받은 �
 
 공장 안전 테스트와 속도 제한 / 진입 금지 구역 배치는 [FactorySafety.md](Docs/FactorySafety.md)를 참고하세요.
 
-다중 지게차의 생성, 독립 센서/SLAM 운용, 편대 순찰, 기본 교착 후진 대응은 [FleetManagement.md](Docs/FleetManagement.md)를 참고하세요. 차량 간 공통 지도 정합, 교차로 예약, 물류 주문 배정은 아직 구현되지 않았습니다.
+다중 지게차의 생성, 독립 센서/SLAM 운용, D-20 배송 시 A-E 랙 집품 및 F 랙 임시 적치 작업 배정, 기본 교착 후진 대응은 [FleetManagement.md](Docs/FleetManagement.md)를 참고하세요. 차량 간 공통 지도 정합과 전체 교차로 예약은 아직 구현되지 않았습니다.
 
 ※ 외형·물리 파라미터 일부는 단순화하거나 추정한 시뮬레이션 값입니다.

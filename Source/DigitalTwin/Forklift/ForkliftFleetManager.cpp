@@ -1,6 +1,8 @@
 #include "Forklift/ForkliftFleetManager.h"
 
 #include "Forklift/AutomatedForklift.h"
+#include "Forklift/Pallet.h"
+#include "Forklift/WoodPallet.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
 #include "Engine/OverlapResult.h"
@@ -107,6 +109,11 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 void AForkliftFleetManager::ToggleFleetOperation(AAutomatedForklift* RequestingForklift)
 {
 	if (!IsValid(RequestingForklift)) return;
+	if (bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty())
+	{
+		RequestingForklift->SetFleetOperationMessage(TEXT("팔레트 작업 중에는 순찰 모드를 바꿀 수 없습니다"));
+		return;
+	}
 	RegisterForklift(RequestingForklift);
 	if (PatrolForklifts.Num() < PatrolFleetSize && !DeployFleet(RequestingForklift))
 	{
@@ -128,6 +135,286 @@ void AForkliftFleetManager::ToggleFleetOperation(AAutomatedForklift* RequestingF
 		}
 	}
 	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Three patrol vehicles %s; player forklift unaffected."), bFleetMoving ? TEXT("started") : TEXT("stopped"));
+}
+
+void AForkliftFleetManager::NotifyPlayerDeliveryOrder(AAutomatedForklift* RequestingForklift, int32 Zone, int32 Slot)
+{
+	if (!IsValid(RequestingForklift) || PatrolForklifts.Contains(RequestingForklift) ||
+		!RequestingForklift->HasSupportedPallet() || Zone != 3 || Slot != 19) return;
+	const int32 SlotCode = Zone * AAutomatedForklift::RackSlotCount + Slot;
+	if (bPlayerDeliveryOrderPending)
+	{
+		if (PlayerDeliveryForklift.Get() == RequestingForklift && PlayerDeliverySlotCode == SlotCode) return;
+		RequestingForklift->SetFleetOperationMessage(TEXT("다른 D-20 배송 작업이 이미 예약되어 있습니다"));
+		return;
+	}
+
+	RegisterForklift(RequestingForklift);
+	PlayerDeliveryForklift = RequestingForklift;
+	PlayerDeliverySlotCode = SlotCode;
+	ReservedRackSlots.Add(SlotCode);
+	PlayerReservedApproach.Init();
+	FBox D20Deck;
+	if (FindSlotDeck(Zone, Slot, D20Deck))
+	{
+		PlayerReservedApproach = D20Deck;
+		PlayerReservedApproach = PlayerReservedApproach.ExpandBy(FVector(320.f, 320.f, 120.f));
+	}
+	bPlayerDeliveryOrderPending = true;
+	bFleetMoving = true;
+	RequestingForklift->SetFleetOperationMessage(TEXT("D-20 배송 예약: 다른 팔레트 3건 배정 대기"));
+	for (AAutomatedForklift* Patrol : PatrolForklifts)
+		if (IsValid(Patrol)) Patrol->StopNavigation();
+	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Player reserved D-20; assigning separate pickup tasks to three patrol forklifts."));
+	TryStartPlayerDeliveryTasks();
+}
+
+void AForkliftFleetManager::NotifyStationArrival(AAutomatedForklift* Forklift, int32 Zone, int32 Slot)
+{
+	for (FForkliftWorkTask& Task : WorkTasks)
+	{
+		if (Task.Forklift.Get() != Forklift) continue;
+		if (Task.Phase == EWorkerTaskPhase::ToSource && Task.SourceZone == Zone && Task.SourceSlot == Slot)
+		{
+			Task.bArrived = true;
+			Task.PhaseStartSeconds = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
+			Forklift->SetFleetOperationMessage(FString::Printf(TEXT("집품 위치 %c-%02d 도착"), TCHAR('A' + Zone), Slot + 1));
+		}
+		else if (Task.Phase == EWorkerTaskPhase::ToBuffer && Zone == 5 && Task.BufferSlot == Slot)
+		{
+			Task.bArrived = true;
+			Forklift->SetFleetOperationMessage(FString::Printf(TEXT("임시 적치 F-%02d 하역 시작"), Slot + 1));
+		}
+		return;
+	}
+}
+
+bool AForkliftFleetManager::FindSlotDeck(int32 Zone, int32 Slot, FBox& OutDeck) const
+{
+	OutDeck.Init();
+	for (const AAutomatedForklift* Forklift : AllForklifts)
+	{
+		if (IsValid(Forklift) && Forklift->GetWorkStationSlotDeck(Zone, Slot, OutDeck)) return true;
+	}
+	return false;
+}
+
+bool AForkliftFleetManager::IsRackSlotOccupied(int32 Zone, int32 Slot) const
+{
+	FBox Deck;
+	if (!FindSlotDeck(Zone, Slot, Deck)) return true;
+	const auto IsSupportedByFleet = [this](const AActor* Actor)
+	{
+		for (const AAutomatedForklift* Forklift : AllForklifts)
+			if (IsValid(Forklift) && Forklift->IsSupportedPallet(Actor)) return true;
+		return false;
+	};
+	const auto IsOnDeck = [&Deck, &IsSupportedByFleet](const AActor* Pallet)
+	{
+		if (!IsValid(Pallet) || IsSupportedByFleet(Pallet)) return false;
+		const FBox Bounds = Pallet->GetComponentsBoundingBox();
+		if (!Bounds.IsValid) return false;
+		const FVector Center = Bounds.GetCenter();
+		const bool bInsidePlanar = Center.X >= Deck.Min.X - 55.f && Center.X <= Deck.Max.X + 55.f &&
+			Center.Y >= Deck.Min.Y - 55.f && Center.Y <= Deck.Max.Y + 55.f;
+		const bool bAtShelfHeight = Center.Z >= Deck.Max.Z - 30.f && Center.Z <= Deck.Max.Z + 115.f;
+		return bInsidePlanar && bAtShelfHeight;
+	};
+	for (TActorIterator<APallet> It(GetWorld()); It; ++It) if (IsOnDeck(*It)) return true;
+	for (TActorIterator<AWoodPallet> It(GetWorld()); It; ++It) if (IsOnDeck(*It)) return true;
+	return false;
+}
+
+void AForkliftFleetManager::TryStartPlayerDeliveryTasks()
+{
+	if (!bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty() || !GetWorld()) return;
+	const float Now = GetWorld()->GetTimeSeconds();
+	if (LastDispatchAttemptSeconds >= 0.f && Now - LastDispatchAttemptSeconds < 2.f) return;
+	LastDispatchAttemptSeconds = Now;
+	if (PatrolForklifts.Num() != PatrolFleetSize)
+	{
+		if (AAutomatedForklift* PlayerForklift = PlayerDeliveryForklift.Get()) DeployFleet(PlayerForklift);
+		if (PatrolForklifts.Num() != PatrolFleetSize) return;
+	}
+
+	struct FSlotCandidate { int32 Zone; int32 Slot; FBox Deck; };
+	TArray<FSlotCandidate> Sources;
+	for (int32 Zone = 0; Zone < 5; ++Zone)
+	{
+		for (int32 Slot = 0; Slot < AAutomatedForklift::RackSlotCount; ++Slot)
+		{
+			const int32 Code = Zone * AAutomatedForklift::RackSlotCount + Slot;
+			if (Code == PlayerDeliverySlotCode || ReservedRackSlots.Contains(Code) || FailedSourceSlots.Contains(Code)) continue;
+			FBox Deck;
+			if (!FindSlotDeck(Zone, Slot, Deck) || !IsRackSlotOccupied(Zone, Slot)) continue;
+			if (PlayerReservedApproach.IsValid && PlayerReservedApproach.IsInside(FVector(Deck.GetCenter().X, Deck.GetCenter().Y, PlayerReservedApproach.GetCenter().Z))) continue;
+			Sources.Add({Zone, Slot, Deck});
+		}
+	}
+	TArray<FSlotCandidate> Buffers;
+	for (int32 Slot = 0; Slot < AAutomatedForklift::RackSlotCount; ++Slot)
+	{
+		const int32 Code = 5 * AAutomatedForklift::RackSlotCount + Slot;
+		FBox Deck;
+		if (!ReservedRackSlots.Contains(Code) && FindSlotDeck(5, Slot, Deck) && !IsRackSlotOccupied(5, Slot))
+			Buffers.Add({5, Slot, Deck});
+	}
+	if (Sources.Num() < PatrolFleetSize || Buffers.Num() < PatrolFleetSize)
+	{
+		if (AAutomatedForklift* PlayerForklift = PlayerDeliveryForklift.Get())
+			PlayerForklift->SetFleetOperationMessage(FString::Printf(TEXT("작업 대기: A-E 적재 팔레트 %d/3, F 임시 적치 빈자리 %d/3"), Sources.Num(), Buffers.Num()));
+		return;
+	}
+
+	TArray<int32> UsedSources;
+	for (int32 WorkerIndex = 0; WorkerIndex < PatrolFleetSize; ++WorkerIndex)
+	{
+		AAutomatedForklift* Worker = PatrolForklifts[WorkerIndex];
+		if (!IsValid(Worker)) return;
+		int32 BestSource = INDEX_NONE;
+		double BestDistance = TNumericLimits<double>::Max();
+		for (int32 CandidateIndex = 0; CandidateIndex < Sources.Num(); ++CandidateIndex)
+		{
+			if (UsedSources.Contains(CandidateIndex)) continue;
+			const double Distance = FVector::DistSquared2D(Worker->GetActorLocation(), Sources[CandidateIndex].Deck.GetCenter());
+			if (Distance < BestDistance) { BestDistance = Distance; BestSource = CandidateIndex; }
+		}
+		if (BestSource == INDEX_NONE) return;
+		UsedSources.Add(BestSource);
+		const FSlotCandidate& Source = Sources[BestSource];
+		const FSlotCandidate& Buffer = Buffers[WorkerIndex];
+		FForkliftWorkTask& Task = WorkTasks.AddDefaulted_GetRef();
+		Task.Forklift = Worker;
+		Task.SourceZone = Source.Zone;
+		Task.SourceSlot = Source.Slot;
+		Task.BufferSlot = Buffer.Slot;
+		Task.Phase = EWorkerTaskPhase::ToSource;
+		Task.PhaseStartSeconds = Now;
+		ReservedRackSlots.Add(Source.Zone * AAutomatedForklift::RackSlotCount + Source.Slot);
+		ReservedRackSlots.Add(Buffer.Zone * AAutomatedForklift::RackSlotCount + Buffer.Slot);
+		Worker->StopNavigation();
+		Worker->SetFleetOperationMessage(FString::Printf(TEXT("팔레트 집품 작업: %c-%02d → F-%02d"), TCHAR('A' + Source.Zone), Source.Slot + 1, Buffer.Slot + 1));
+		Worker->GoToStation(Source.Zone, Source.Slot);
+	}
+	if (AAutomatedForklift* PlayerForklift = PlayerDeliveryForklift.Get())
+		PlayerForklift->SetFleetOperationMessage(TEXT("D-20 배송 중 · 순찰 지게차 3대 집품 작업 배정 완료"));
+	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Assigned three distinct rack pallet pickups; D-20 reserved and F-row buffer slots allocated."));
+}
+
+void AForkliftFleetManager::ReleaseWorkerTaskSlots(const FForkliftWorkTask& Task)
+{
+	ReservedRackSlots.Remove(Task.SourceZone * AAutomatedForklift::RackSlotCount + Task.SourceSlot);
+	ReservedRackSlots.Remove(5 * AAutomatedForklift::RackSlotCount + Task.BufferSlot);
+}
+
+void AForkliftFleetManager::CompleteWorkerTask(int32 TaskIndex)
+{
+	if (!WorkTasks.IsValidIndex(TaskIndex)) return;
+	FForkliftWorkTask Task = WorkTasks[TaskIndex];
+	if (AAutomatedForklift* Worker = Task.Forklift.Get())
+		Worker->SetFleetOperationMessage(FString::Printf(TEXT("작업 완료: %c-%02d → F-%02d"), TCHAR('A' + Task.SourceZone), Task.SourceSlot + 1, Task.BufferSlot + 1));
+	ReleaseWorkerTaskSlots(Task);
+	WorkTasks.RemoveAtSwap(TaskIndex);
+}
+
+void AForkliftFleetManager::FailWorkerTask(int32 TaskIndex, const FString& Reason)
+{
+	if (!WorkTasks.IsValidIndex(TaskIndex)) return;
+	FForkliftWorkTask Task = WorkTasks[TaskIndex];
+	if (AAutomatedForklift* Worker = Task.Forklift.Get())
+	{
+		Worker->StopFleetWork();
+		Worker->SetFleetOperationMessage(FString::Printf(TEXT("작업 중지: %s"), *Reason));
+	}
+	FailedSourceSlots.Add(Task.SourceZone * AAutomatedForklift::RackSlotCount + Task.SourceSlot);
+	ReleaseWorkerTaskSlots(Task);
+	UE_LOG(LogTemp, Warning, TEXT("[FORKLIFT_FLEET] Worker task failed: source %c-%02d, %s"), TCHAR('A' + Task.SourceZone), Task.SourceSlot + 1, *Reason);
+	WorkTasks.RemoveAtSwap(TaskIndex);
+}
+
+void AForkliftFleetManager::UpdatePlayerDeliveryTasks(float DeltaSeconds)
+{
+	const float Now = GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f;
+	for (int32 Index = WorkTasks.Num() - 1; Index >= 0; --Index)
+	{
+		if (!WorkTasks.IsValidIndex(Index)) continue;
+		FForkliftWorkTask& Task = WorkTasks[Index];
+		AAutomatedForklift* Worker = Task.Forklift.Get();
+		if (!IsValid(Worker)) { FailWorkerTask(Index, TEXT("지게차를 찾을 수 없음")); continue; }
+		switch (Task.Phase)
+		{
+		case EWorkerTaskPhase::ToSource:
+			if (Task.bArrived)
+			{
+				Task.Phase = EWorkerTaskPhase::WaitForPickupHeight;
+				Task.PhaseStartSeconds = Now;
+			}
+			else if (Now - Task.PhaseStartSeconds > 240.f) FailWorkerTask(Index, TEXT("집품 위치까지 이동 시간 초과"));
+			break;
+		case EWorkerTaskPhase::WaitForPickupHeight:
+			if (!Worker->IsRackHeightAlignmentActive())
+			{
+				Worker->ToggleAutoPickup();
+				if (Worker->GetAutoPickupState() == EAutoPickupState::Detecting)
+				{
+					Task.Phase = EWorkerTaskPhase::Picking;
+					Task.PhaseStartSeconds = Now;
+					Worker->SetFleetOperationMessage(TEXT("팔레트 위치·삽입구 자동 인식 중"));
+				}
+				else FailWorkerTask(Index, Worker->GetAutoPickupStatus());
+			}
+			else if (Now - Task.PhaseStartSeconds > 45.f) FailWorkerTask(Index, TEXT("선반 높이 자동 정렬 시간 초과"));
+			break;
+		case EWorkerTaskPhase::Picking:
+			if (Worker->GetAutoPickupState() == EAutoPickupState::Complete && Worker->HasSupportedPallet())
+			{
+				Task.Phase = EWorkerTaskPhase::ToBuffer;
+				Task.bArrived = false;
+				Task.PhaseStartSeconds = Now;
+				Worker->SetFleetOperationMessage(FString::Printf(TEXT("집품 완료 · F-%02d 임시 적치 이동"), Task.BufferSlot + 1));
+				Worker->GoToStation(5, Task.BufferSlot);
+			}
+			else if (Worker->GetAutoPickupState() == EAutoPickupState::Failed || Now - Task.PhaseStartSeconds > 90.f)
+				FailWorkerTask(Index, Worker->GetAutoPickupStatus());
+			break;
+		case EWorkerTaskPhase::ToBuffer:
+			if (Task.bArrived)
+			{
+				Task.Phase = EWorkerTaskPhase::Unloading;
+				Task.PhaseStartSeconds = Now;
+			}
+			else if (Now - Task.PhaseStartSeconds > 240.f) FailWorkerTask(Index, TEXT("임시 적치 구역까지 이동 시간 초과"));
+			break;
+		case EWorkerTaskPhase::Unloading:
+			if (!Worker->IsNavigationActive() && !Worker->HasSupportedPallet())
+			{
+				if (Worker->GetNavigationStatus().Contains(TEXT("선반 하역 완료"))) CompleteWorkerTask(Index);
+				else if (Worker->GetNavigationStatus().Contains(TEXT("선반 하역 중지"))) FailWorkerTask(Index, Worker->GetNavigationStatus());
+			}
+			else if (Now - Task.PhaseStartSeconds > 180.f) FailWorkerTask(Index, TEXT("임시 적치 하역 시간 초과"));
+			break;
+		}
+	}
+	if (bPlayerDeliveryOrderPending)
+	{
+		TryStartPlayerDeliveryTasks();
+		if (AAutomatedForklift* Player = PlayerDeliveryForklift.Get(); Player &&
+			!Player->HasSupportedPallet() && !Player->IsNavigationActive() &&
+			Player->GetNavigationStatus().Contains(TEXT("선반 하역 완료")))
+		{
+			ReservedRackSlots.Remove(PlayerDeliverySlotCode);
+			PlayerDeliverySlotCode = INDEX_NONE;
+			PlayerReservedApproach.Init();
+			Player->SetFleetOperationMessage(TEXT("D-20 배송 완료"));
+			PlayerDeliveryForklift.Reset();
+			bPlayerDeliveryOrderPending = false;
+			UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Player pallet is settled at D-20; destination and approach reservation released."));
+		}
+	}
+	else if (WorkTasks.IsEmpty())
+	{
+		FailedSourceSlots.Reset();
+	}
 }
 
 void AForkliftFleetManager::UpdateDeadlockHandling(float DeltaSeconds)
@@ -178,6 +465,7 @@ void AForkliftFleetManager::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 	AllForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
 	PatrolForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
+	UpdatePlayerDeliveryTasks(DeltaSeconds);
 	if (!bFleetMoving) return;
 	DeadlockCheckElapsed += DeltaSeconds;
 	if (DeadlockCheckElapsed < 1.f) return;
