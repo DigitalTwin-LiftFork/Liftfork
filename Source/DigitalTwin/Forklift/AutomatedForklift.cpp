@@ -287,6 +287,8 @@ void AAutomatedForklift::BeginPlay()
 	// Constraints must see the final chassis pose. Configuring them before this
 	// placement correction created an implicit first-frame displacement.
 	ConfigureKinematicForkMechanism();
+	// Existing Factory actors can retain the former default as a serialized value.
+	if (FMath::IsNearlyEqual(ForkLoadFrictionCoefficient, .25f)) ForkLoadFrictionCoefficient = .65f;
 	ForkContactPhysicalMaterial = NewObject<UPhysicalMaterial>(this, TEXT("ForkLoadContactMaterial"));
 	ForkContactPhysicalMaterial->Friction = FMath::Max(0.f, ForkLoadFrictionCoefficient);
 	ForkContactPhysicalMaterial->Restitution = .02f;
@@ -861,7 +863,7 @@ void AAutomatedForklift::LogInputInvocation(const TCHAR* InputName, float Value)
 }
 void AAutomatedForklift::Drive(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual drive input"), false); DriveInput = Value; LogInputInvocation(TEXT("ForkliftMoveForward(W/S)"), Value); }
 void AAutomatedForklift::Steer(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual steering input"), false); SteerInput = Value; }
-void AAutomatedForklift::Lift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual lift input"), false); LiftInput = Value; LogInputInvocation(TEXT("ForkliftLift(E/Q)"), Value); }
+void AAutomatedForklift::Lift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual lift input"), false); if (!FMath::IsNearlyZero(Value)) bTransportHeightAdjusted = false; LiftInput = Value; LogInputInvocation(TEXT("ForkliftLift(E/Q)"), Value); }
 void AAutomatedForklift::Reach(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual reach input"), false); ReachInput = Value; LogInputInvocation(TEXT("ForkliftReach(R/F)"), Value); }
 void AAutomatedForklift::SideShift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual side-shift input"), false); SideShiftInput = Value; LogInputInvocation(TEXT("ForkliftSideShift(Z/C)"), Value); }
 
@@ -3654,12 +3656,22 @@ void AAutomatedForklift::Tick(float Dt)
 	RequestedSpeedCmPerSec = ApplyFactorySafetyInterlocks(RequestedSpeedCmPerSec, Dt);
 	const float PreviousForwardSpeedCmPerSec = CurrentForwardSpeedCmPerSec;
 	const float GripAccelerationLimitCmPerSec2 = FMath::Max(1.f, GroundFrictionCoefficient * 980.f);
+	float LoadGripAccelerationLimitCmPerSec2 = BIG_NUMBER;
+	for (const TWeakObjectPtr<AActor>& WeakLoad : SupportedLoadActors)
+	{
+		const AActor* Load = WeakLoad.Get();
+		float SurfaceFriction = 1.f;
+		if (const APallet* Pallet = Cast<APallet>(Load)) SurfaceFriction = Pallet->GetSurfaceFriction();
+		else if (const AWoodPallet* WoodPallet = Cast<AWoodPallet>(Load)) SurfaceFriction = WoodPallet->GetSurfaceFriction();
+		LoadGripAccelerationLimitCmPerSec2 = FMath::Min(LoadGripAccelerationLimitCmPerSec2,
+			FMath::Max(1.f, .75f * ForkLoadFrictionCoefficient * SurfaceFriction * 980.f));
+	}
 	const bool bDirectionChange = RequestedSpeedCmPerSec * PreviousForwardSpeedCmPerSec < 0.f;
 	const bool bBrakingOrReversing = FMath::Abs(RequestedSpeedCmPerSec) < FMath::Abs(PreviousForwardSpeedCmPerSec) || bDirectionChange;
 	const float IntegrationTargetSpeedCmPerSec = bDirectionChange ? 0.f : RequestedSpeedCmPerSec;
 	const float AccelerationLimitCmPerSec2 = FMath::Min(
 		bBrakingOrReversing ? BrakeDecelerationCmPerSec2 : (bIsLoaded ? LoadedAccelerationCmPerSec2 : UnloadedAccelerationCmPerSec2),
-		GripAccelerationLimitCmPerSec2);
+		FMath::Min(GripAccelerationLimitCmPerSec2, LoadGripAccelerationLimitCmPerSec2));
 	float CandidateSpeedCmPerSec = FMath::FInterpConstantTo(PreviousForwardSpeedCmPerSec, IntegrationTargetSpeedCmPerSec, Dt, AccelerationLimitCmPerSec2);
 	const float LongitudinalAccelerationCmPerSec2 = Dt > SMALL_NUMBER ? (CandidateSpeedCmPerSec - PreviousForwardSpeedCmPerSec) / Dt : 0.f;
 	const float WheelbaseCm = FMath::Max(1.f, Dimensions.WheelbaseCm);

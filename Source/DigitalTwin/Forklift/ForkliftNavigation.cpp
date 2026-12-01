@@ -359,6 +359,19 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 	RackHeightCommand = 0.f;
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	if (Index < 0 || Index >= WorkStationCount || Slot < INDEX_NONE || Slot >= RackSlotCount) return;
+	if (bIsLoaded && !bTransportHeightAdjusted && LiftCm > 60.f)
+	{
+		StopNavigation();
+		CancelAutoPickup(TEXT("구역 이동 선택"), false);
+		ClearAutomaticCommands();
+		PendingWorkStation = Index;
+		PendingRackSlot = Slot;
+		TransportPhase = ETransportPhase::Raise;
+		TransportPhaseElapsed = 0.f;
+		NavigationStatus = FString::Printf(TEXT("%s 이동 준비: 적재 포크를 운반 높이로 낮추는 중"), *WorkStationLabel(Index));
+		UE_LOG(LogTemp, Log, TEXT("Work station %d waiting for loaded fork to lower from %.1f cm"), Index, LiftCm);
+		return;
+	}
 	const FWorkStation& Station = WorkStations[Index];
 	if (!Slam || Station.MapGeneration != Slam->GetMapGeneration())
 	{

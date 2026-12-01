@@ -173,7 +173,7 @@ public:
 	UPROPERTY(VisibleAnywhere, Category="Stability|Rollover") bool bChassisTippedOver = false;
 	UPROPERTY(VisibleAnywhere, Category="Stability|Rollover") float ChassisRolloverAngleDeg = 0.f;
 	/** Fork-to-load friction multiplier; Chaos combines this with the pallet's surface friction. */
-	UPROPERTY(EditAnywhere, Category="Load handling|Physics", meta=(ClampMin="0.0", ClampMax="1.5")) float ForkLoadFrictionCoefficient = .25f;
+	UPROPERTY(EditAnywhere, Category="Load handling|Physics", meta=(ClampMin="0.0", ClampMax="1.5")) float ForkLoadFrictionCoefficient = .65f;
 	UPROPERTY(VisibleAnywhere, Category="Load handling|Physics") bool bSupportedLoadSlipRisk = false;
 	UPROPERTY(VisibleAnywhere, Category="Load handling|Physics") float SupportedLoadAccelerationCmPerSec2 = 0.f;
 	/** Impact thresholds use estimated impulse in N*s from closing speed and effective truck/load mass. */
