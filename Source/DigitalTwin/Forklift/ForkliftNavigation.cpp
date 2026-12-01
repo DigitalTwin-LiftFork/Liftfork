@@ -75,7 +75,7 @@ void AAutomatedForklift::UpdateTransportAutomation(float Dt)
  DriveInput = SteerInput = LiftInput = ReachInput = SideShiftInput = 0.f;
  if (TransportPhase == ETransportPhase::Raise)
  {
-  if (bSupported) bTransportPickupContactPending = false;
+  if (bSupported) { bTransportPickupContactPending = false; TransportSupportLossSeconds = 0.f; }
   if (bTransportPickupContactPending && !bSupported)
   {
    if (LiftCm >= 12.f || TransportPhaseElapsed > 3.f)
@@ -90,10 +90,43 @@ void AAutomatedForklift::UpdateTransportAutomation(float Dt)
    NavigationStatus = FString::Printf(TEXT("완전 삽입 확인: 팔레트 접촉 인양 %.1fcm"), LiftCm);
    return;
   }
-  if (!bSupported) { TransportPhase = ETransportPhase::None; bTransportHeightAdjusted = true; NavigationStatus = TEXT("운반 높이 조절 중지: 적재가 감지되지 않음"); return; }
+  if (!bSupported)
+  {
+   if (PendingWorkStation != INDEX_NONE)
+   {
+    TransportSupportLossSeconds += Dt;
+    if (TransportSupportLossSeconds < .5f)
+    {
+     NavigationStatus = TEXT("이동 준비 대기: 팔레트 지지 접촉 재확인 중");
+     return;
+    }
+    PendingWorkStation = PendingRackSlot = INDEX_NONE;
+    bTransportHeightAdjusted = false;
+    TransportPhase = ETransportPhase::None;
+    NavigationStatus = TEXT("이동 준비 중지: 팔레트가 포크에서 벗어났습니다");
+    UE_LOG(LogTemp, Warning, TEXT("Delivery preparation stopped: load support was lost for %.2fs"), TransportSupportLossSeconds);
+    return;
+   }
+   TransportPhase = ETransportPhase::None; bTransportHeightAdjusted = true; NavigationStatus = TEXT("운반 높이 조절 중지: 적재가 감지되지 않음"); return;
+  }
   const float Difference = 25.f - LiftCm;
-  if (FMath::Abs(Difference) <= 1.f) { TransportPhase = ETransportPhase::None; bTransportHeightAdjusted = true; NavigationStatus = TEXT("팔레트 운반 높이 25cm 준비 완료"); return; }
-  if (TransportPhaseElapsed > 8.f) { TransportPhase = ETransportPhase::None; bTransportHeightAdjusted = true; NavigationStatus = TEXT("운반 높이 조절 실패: 포크 이동이 막힘"); return; }
+  if (FMath::Abs(Difference) <= 1.f)
+  {
+   TransportPhase = ETransportPhase::None;
+   bTransportHeightAdjusted = true;
+   NavigationStatus = TEXT("팔레트 운반 높이 25cm 준비 완료");
+   UE_LOG(LogTemp, Log, TEXT("Delivery fork ready at %.1fcm; pending station %d slot %d"), LiftCm, PendingWorkStation, PendingRackSlot);
+   return;
+  }
+  if (TransportPhaseElapsed > 8.f)
+  {
+   if (PendingWorkStation != INDEX_NONE) PendingWorkStation = PendingRackSlot = INDEX_NONE;
+   TransportPhase = ETransportPhase::None;
+   bTransportHeightAdjusted = true;
+   NavigationStatus = TEXT("운반 높이 조절 실패: 포크 이동이 막힘");
+   UE_LOG(LogTemp, Warning, TEXT("Delivery preparation stopped: fork remained at %.1fcm after %.1fs"), LiftCm, TransportPhaseElapsed);
+   return;
+  }
   LiftInput = FMath::Sign(Difference) * FMath::Min(1.f, FMath::Abs(Difference) / FMath::Max(1.f, Motion.LoadedLiftSpeedCmPerSec * Dt));
   NavigationStatus = FString::Printf(TEXT("적재 감지: 운반 높이 25cm 조절 중 (현재 %.1fcm)"), LiftCm);
   return;
@@ -352,13 +385,16 @@ FBox2D AAutomatedForklift::RackMenuButtonRect(float Width, float Height, int32 S
 	return FBox2D(FVector2D(X, Y), FVector2D(X + Step * (Slot == RackSlotCount ? 3.f : 1.f) - 4.f, Y + 28.f));
 }
 
-void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
+void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPendingRequest)
 {
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	if (Index < 0 || Index >= WorkStationCount || Slot < INDEX_NONE || Slot >= RackSlotCount) return;
+	// A new command must recheck the current fork height. The previous transport
+	// attempt can have marked this adjusted even if the fork was raised afterward.
+	if (!bResumingPendingRequest) bTransportHeightAdjusted = false;
 	if (bIsLoaded && !bTransportHeightAdjusted && LiftCm > 60.f)
 	{
 		StopNavigation();
@@ -368,8 +404,17 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 		PendingRackSlot = Slot;
 		TransportPhase = ETransportPhase::Raise;
 		TransportPhaseElapsed = 0.f;
+		TransportSupportLossSeconds = 0.f;
+		bTransportPickupContactPending = false;
 		NavigationStatus = FString::Printf(TEXT("%s 이동 준비: 적재 포크를 운반 높이로 낮추는 중"), *WorkStationLabel(Index));
 		UE_LOG(LogTemp, Log, TEXT("Work station %d waiting for loaded fork to lower from %.1f cm"), Index, LiftCm);
+		return;
+	}
+	if (bResumingPendingRequest && bIsLoaded && LiftCm > 60.f)
+	{
+		PendingWorkStation = PendingRackSlot = INDEX_NONE;
+		NavigationStatus = FString::Printf(TEXT("이동 준비 중지: 포크가 아직 %.1fcm입니다 (60cm 이하 필요)"), LiftCm);
+		UE_LOG(LogTemp, Warning, TEXT("Delivery route rejected: loaded fork is still %.1fcm high"), LiftCm);
 		return;
 	}
 	const FWorkStation& Station = WorkStations[Index];
@@ -763,7 +808,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 				const FVector2D Start = BodyPose(Slam, NavigationSensor);
 				ResolveWorkStations(*Slam, Start);
 				if (PendingWorkStation != INDEX_NONE && IsWorkStationRegistered(PendingWorkStation))
-					GoToStation(PendingWorkStation, PendingRackSlot);
+					GoToStation(PendingWorkStation, PendingRackSlot, true);
 			}
 		}
 		return;

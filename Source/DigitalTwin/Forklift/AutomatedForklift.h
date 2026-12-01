@@ -480,7 +480,7 @@ public:
 	int32 RackMenuZone = INDEX_NONE;
 	int32 RackMenuSlot = INDEX_NONE;
 	static FBox2D RackMenuButtonRect(float Width, float Height, int32 Slot);
-	void GoToStation(int32 Index, int32 Slot = INDEX_NONE);
+	void GoToStation(int32 Index, int32 Slot = INDEX_NONE, bool bResumingPendingRequest = false);
 	bool IsSupportedPallet(const AActor* Actor) const;
 	bool HasPendingWorkStation() const { return PendingWorkStation != INDEX_NONE; }
 	int32 GetSelectedWorkStation() const { return HasPendingWorkStation() ? PendingWorkStation : ActiveWorkStation; }
@@ -596,6 +596,7 @@ private:
 	bool bTransportPickupContactPending = false;
 	float TransportPickupRetryAt = 0.f;
 	float TransportPhaseElapsed = 0.f;
+	float TransportSupportLossSeconds = 0.f;
 	FVector TransportBackOutStart = FVector::ZeroVector;
 	float TransportBackOutTargetCm = 200.f;
 	bool bNavigationEscapeBackOut = false;
