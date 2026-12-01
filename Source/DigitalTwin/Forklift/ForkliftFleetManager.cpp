@@ -3,6 +3,7 @@
 #include "Forklift/AutomatedForklift.h"
 #include "Forklift/Pallet.h"
 #include "Forklift/WoodPallet.h"
+#include "Components/BoxComponent.h"
 #include "Components/PrimitiveComponent.h"
 #include "Engine/World.h"
 #include "Engine/OverlapResult.h"
@@ -31,6 +32,13 @@ bool AForkliftFleetManager::IsSpawnAreaClear(const FVector& Location, const AAut
 	ObjectTypes.AddObjectTypesToQuery(ECC_PhysicsBody);
 	ObjectTypes.AddObjectTypesToQuery(ECC_Pawn);
 	FCollisionQueryParams Query(SCENE_QUERY_STAT(ForkliftFleetSpawn), false, IgnoreForklift);
+	FHitResult Floor;
+	if (!GetWorld()->LineTraceSingleByObjectType(Floor, Location + FVector(0.f, 0.f, 20.f),
+		Location - FVector(0.f, 0.f, 120.f), ObjectTypes, Query) ||
+		Floor.ImpactNormal.Z < .9f ||
+		(IgnoreForklift && FMath::Abs(Floor.ImpactPoint.Z -
+			(IgnoreForklift->GetActorLocation().Z - IgnoreForklift->BodyCollision->GetScaledBoxExtent().Z)) > 15.f))
+		return false;
 	TArray<FOverlapResult> Overlaps;
 	// The body/tines extend forward from the actor origin. Keep the query above
 	// the floor; an earlier 100 cm half-height intersected the floor and rejected
@@ -55,7 +63,7 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 	TArray<FVector> SpawnLocations;
 	const FVector Right = LeadForklift->GetActorRightVector();
 	const FVector Forward = LeadForklift->GetActorForwardVector();
-	const float CandidateRadii[] = {700.f, 1050.f, 1450.f, 1900.f, 2400.f, 3000.f, 3700.f, 4500.f};
+	const float CandidateRadii[] = {1600.f, 2000.f, 2400.f, 3000.f, 3700.f, 4500.f, 5400.f, 6400.f};
 	for (const float Radius : CandidateRadii)
 	{
 		for (int32 Direction = 0; Direction < 16 && SpawnLocations.Num() < PatrolFleetSize; ++Direction)
@@ -67,7 +75,7 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 			bool bSeparatedFromPlanned = true;
 			for (const FVector& Planned : SpawnLocations)
 			{
-				if (FVector::DistSquared2D(Candidate, Planned) < FMath::Square(650.f))
+				if (FVector::DistSquared2D(Candidate, Planned) < FMath::Square(1400.f))
 				{
 					bSeparatedFromPlanned = false;
 					break;

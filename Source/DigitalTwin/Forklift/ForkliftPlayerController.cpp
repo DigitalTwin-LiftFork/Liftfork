@@ -39,11 +39,13 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 			{
 				if (!AAutomatedForklift::RackMenuButtonRect(ViewX, ViewY, Slot).IsInside(MousePosition)) continue;
 				if (Slot < AAutomatedForklift::RackSlotCount) Forklift->RackMenuSlot = Slot;
-				else if (Forklift->RackMenuSlot != INDEX_NONE)
+				else
 				{
 					const int32 Zone = Forklift->RackMenuZone;
+					const int32 SelectedSlot = Forklift->RackMenuSlot;
 					Forklift->RackMenuZone = INDEX_NONE;
-					Forklift->GoToStation(Zone, Forklift->RackMenuSlot);
+					Forklift->RackMenuSlot = INDEX_NONE;
+					Forklift->GoToStation(Zone, SelectedSlot);
 				}
 				return;
 			}

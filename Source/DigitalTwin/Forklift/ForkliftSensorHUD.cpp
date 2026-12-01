@@ -39,7 +39,7 @@ void AForkliftSensorHUD::DrawHUD()
 			{
 				const bool bMove = Slot == AAutomatedForklift::RackSlotCount;
 				const FBox2D Rect = AAutomatedForklift::RackMenuButtonRect(Canvas->SizeX, Canvas->SizeY, Slot);
-				const bool bHighlighted = bMove ? Forklift->RackMenuSlot != INDEX_NONE : Forklift->RackMenuSlot == Slot;
+				const bool bHighlighted = bMove || Forklift->RackMenuSlot == Slot;
 				DrawRect(bHighlighted ? FLinearColor(.1f,.48f,.29f,1.f) : FLinearColor(.06f,.19f,.27f,.98f),
 					Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Rect.GetSize().Y);
 				const FString Label = bMove ? TEXT("이동") : FString::Printf(TEXT("%c-%02d"), TCHAR('A' + Forklift->RackMenuZone), Slot + 1);
@@ -59,7 +59,7 @@ void AForkliftSensorHUD::DrawHUD()
 	const bool bRunning = Forklift->GetAutoPickupState() == EAutoPickupState::Detecting || Forklift->GetAutoPickupState() == EAutoPickupState::Approaching || Forklift->GetAutoPickupState() == EAutoPickupState::Aligning || Forklift->GetAutoPickupState() == EAutoPickupState::Inserting || Forklift->GetAutoPickupState() == EAutoPickupState::Lifting;
 
 	const float ButtonY = Canvas->SizeY - 72.f;
-	DrawText(TEXT("선반 선택 · 구역 → 번호 → 이동"),
+	DrawText(TEXT("선반 선택 · 구역 → 이동 (번호 선택 가능)"),
 		FLinearColor::White, 24.f, ButtonY - 31.f, nullptr, .72f);
 
 	const FBox2D NavButton=AAutomatedForklift::NavigationButtonRect(Canvas->SizeY);
