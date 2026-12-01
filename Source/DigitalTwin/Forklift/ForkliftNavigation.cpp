@@ -187,6 +187,18 @@ void AAutomatedForklift::SetFleetIdentity(int32 InFleetId, AForkliftFleetManager
 {
 	FleetId = InFleetId;
 	FleetManager = InManager;
+	if (FleetId > 0)
+	{
+		// Preserve the independent RGB-D sensor while reducing the PIE capture
+		// load from four simultaneous full-resolution scene-capture pairs.
+		PalletSensorCaptureIntervalSeconds = FMath::Max(PalletSensorCaptureIntervalSeconds, .125f);
+	}
+}
+
+void AAutomatedForklift::SetFleetProtectedRegion(const FBox& Region, bool bEnabled)
+{
+	bFleetProtectedRegionActive = bEnabled && Region.IsValid;
+	FleetProtectedRegion = bFleetProtectedRegionActive ? Region : FBox(ForceInit);
 }
 
 bool AAutomatedForklift::TryFleetDeadlockYield(const FString& Reason)
@@ -774,10 +786,12 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		!NavigationRoute.IsEmpty() && S->CanBridgeRejectedScan(Now);
 	const double ScanAge = Now - NavigationSensor->GetLatestScan().TimestampSeconds;
 	const double ScanTimeout = NavigationSensor->GetScanTimeout();
-	if ((!bTrackingFresh && !bBridgingScan && !bUsingFactoryOdometry) || ScanAge > ScanTimeout || Dt > .15f)
+	const bool bFrameSeverelyStalled = Dt > .5f;
+	const bool bFrameSlow = Dt > .15f;
+	if ((!bTrackingFresh && !bBridgingScan && !bUsingFactoryOdometry) || ScanAge > ScanTimeout || bFrameSeverelyStalled)
 	{
-		if (Dt > .15f)
-			NavigationStatus = FString::Printf(TEXT("정지: 프레임 지연 %.0fms (한도 150ms)"), Dt * 1000.f);
+		if (bFrameSeverelyStalled)
+			NavigationStatus = FString::Printf(TEXT("정지: 심한 프레임 지연 %.0fms (한도 500ms)"), Dt * 1000.f);
 		else if (ScanAge > ScanTimeout)
 			NavigationStatus = FString::Printf(TEXT("정지: 라이다 스캔 지연 %.2fs (한도 %.2fs)"), ScanAge, ScanTimeout);
 		else
@@ -795,6 +809,8 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		}
 		return;
 	}
+	if (bFrameSlow)
+		NavigationStatus = FString::Printf(TEXT("저속 주행: 프레임 지연 %.0fms"), Dt * 1000.f);
 	if (NavigationTrackingWaitStart>=0.f)
 	{
 		NavigationProgressTime=Now;
@@ -1044,6 +1060,12 @@ FollowNavigationRoute:
 			Obstacles.Num(), bCarryingLoad ? TEXT("감지") : TEXT("미감지"));
 		if (!TryNavigationBackOut(Reason)) BeginNavigationRecovery(Reason);
 		return;
+	}
+	if (bFrameSlow)
+	{
+		const float SlowFrameScale = FMath::Clamp(.15f / FMath::Max(.15f, Dt), .35f, 1.f);
+		BestSpeed *= SlowFrameScale;
+		BestRate *= SlowFrameScale;
 	}
 	// Simulation collision guard is separate from sensor-based planning.
 	// Sweep all physical parts at small increments, including yaw, to stop for

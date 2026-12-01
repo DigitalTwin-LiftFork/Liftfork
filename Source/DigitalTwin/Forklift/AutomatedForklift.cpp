@@ -731,6 +731,13 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				if (BlockingTraffic) break;
 			}
 			AActor* BlockingStaticObstacle = nullptr;
+			bool bEnteringFleetProtectedRegion = false;
+			if (FleetId > 0 && bFleetProtectedRegionActive)
+			{
+				const FBox ProtectedEnvelope = FleetProtectedRegion.ExpandBy(FVector(BodyExtent.X, BodyExtent.Y, BodyExtent.Z));
+				const FVector ProbePoint = GetActorLocation() + TravelDirection * (LookAheadCm + BodyExtent.X);
+				bEnteringFleetProtectedRegion = !ProtectedEnvelope.IsInside(GetActorLocation()) && ProtectedEnvelope.IsInside(ProbePoint);
+			}
 			if (!BlockingTraffic)
 			{
 				const float StaticLookAheadCm = FMath::Max(SafetyStaticClearanceCm,
@@ -752,7 +759,13 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				}
 			}
 
-			if (BlockingTraffic)
+			if (bEnteringFleetProtectedRegion)
+			{
+				SafetyInterlockStatus = TEXT("D-20 배송 통로 우선권: 순찰 차량 대기");
+				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
+				RequestedSpeedCmPerSec = 0.f;
+			}
+			else if (BlockingTraffic)
 			{
 				SafetyInterlockStatus = FString::Printf(TEXT("통행 양보 정지: %s"), *GetNameSafe(BlockingTraffic));
 				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;

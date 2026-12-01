@@ -494,6 +494,7 @@ public:
 	/** Fleet controls: set by the manager when this vehicle joins the fleet. */
 	void SetFleetIdentity(int32 InFleetId, AForkliftFleetManager* InManager);
 	void SetFleetOperationMessage(const FString& Message) { FleetOperationStatus = Message; }
+	void SetFleetProtectedRegion(const FBox& Region, bool bEnabled);
 	int32 GetFleetId() const { return FleetId; }
 	bool TryFleetDeadlockYield(const FString& Reason);
 	void ToggleFleetOperation();
@@ -578,6 +579,8 @@ private:
 	FString NavigationStatus = TEXT("하단 랜덤 순찰 시작 버튼을 누르세요");
 	UPROPERTY(VisibleAnywhere, Category="Fleet") int32 FleetId = INDEX_NONE;
 	UPROPERTY(VisibleAnywhere, Category="Fleet") FString FleetOperationStatus = TEXT("대기");
+	FBox FleetProtectedRegion{ForceInit};
+	bool bFleetProtectedRegionActive = false;
 	TWeakObjectPtr<AForkliftFleetManager> FleetManager;
 	float DriveInput = 0.f, SteerInput = 0.f, LiftInput = 0.f, ReachInput = 0.f, SideShiftInput = 0.f;
 	/** Automatic commands deliberately use a separate channel. Axis bindings invoke

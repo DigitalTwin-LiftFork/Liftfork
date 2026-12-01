@@ -158,13 +158,17 @@ void AForkliftFleetManager::NotifyPlayerDeliveryOrder(AAutomatedForklift* Reques
 	if (FindSlotDeck(Zone, Slot, D20Deck))
 	{
 		PlayerReservedApproach = D20Deck;
-		PlayerReservedApproach = PlayerReservedApproach.ExpandBy(FVector(320.f, 320.f, 120.f));
+		PlayerReservedApproach = PlayerReservedApproach.ExpandBy(FVector(650.f, 650.f, 160.f));
 	}
 	bPlayerDeliveryOrderPending = true;
 	bFleetMoving = true;
 	RequestingForklift->SetFleetOperationMessage(TEXT("D-20 배송 예약: 다른 팔레트 3건 배정 대기"));
 	for (AAutomatedForklift* Patrol : PatrolForklifts)
-		if (IsValid(Patrol)) Patrol->StopNavigation();
+		if (IsValid(Patrol))
+		{
+			Patrol->SetFleetProtectedRegion(PlayerReservedApproach, PlayerReservedApproach.IsValid != 0);
+			Patrol->StopNavigation();
+		}
 	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Player reserved D-20; assigning separate pickup tasks to three patrol forklifts."));
 	TryStartPlayerDeliveryTasks();
 }
@@ -405,6 +409,8 @@ void AForkliftFleetManager::UpdatePlayerDeliveryTasks(float DeltaSeconds)
 			ReservedRackSlots.Remove(PlayerDeliverySlotCode);
 			PlayerDeliverySlotCode = INDEX_NONE;
 			PlayerReservedApproach.Init();
+			for (AAutomatedForklift* Patrol : PatrolForklifts)
+				if (IsValid(Patrol)) Patrol->SetFleetProtectedRegion(FBox(ForceInit), false);
 			Player->SetFleetOperationMessage(TEXT("D-20 배송 완료"));
 			PlayerDeliveryForklift.Reset();
 			bPlayerDeliveryOrderPending = false;
@@ -419,16 +425,18 @@ void AForkliftFleetManager::UpdatePlayerDeliveryTasks(float DeltaSeconds)
 
 void AForkliftFleetManager::UpdateDeadlockHandling(float DeltaSeconds)
 {
-	for (int32 A = 0; A < PatrolForklifts.Num(); ++A)
+	for (int32 A = 0; A < AllForklifts.Num(); ++A)
 	{
-		AAutomatedForklift* First = PatrolForklifts[A];
+		AAutomatedForklift* First = AllForklifts[A];
 		if (!IsValid(First) || !First->IsNavigationActive()) continue;
-		for (int32 B = A + 1; B < PatrolForklifts.Num(); ++B)
+		for (int32 B = A + 1; B < AllForklifts.Num(); ++B)
 		{
-			AAutomatedForklift* Second = PatrolForklifts[B];
+			AAutomatedForklift* Second = AllForklifts[B];
 			if (!IsValid(Second) || !Second->IsNavigationActive()) continue;
-			const bool bFirstYielding = First->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지"));
-			const bool bSecondYielding = Second->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지"));
+			const bool bFirstYielding = First->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지")) ||
+				First->SafetyInterlockStatus.Contains(TEXT("D-20 배송 통로 우선권"));
+			const bool bSecondYielding = Second->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지")) ||
+				Second->SafetyInterlockStatus.Contains(TEXT("D-20 배송 통로 우선권"));
 			const bool bClose = FVector::DistSquared2D(First->GetActorLocation(), Second->GetActorLocation()) < FMath::Square(700.f);
 			const uint32 Low = static_cast<uint32>(FMath::Min(First->GetFleetId(), Second->GetFleetId()));
 			const uint32 High = static_cast<uint32>(FMath::Max(First->GetFleetId(), Second->GetFleetId()));
