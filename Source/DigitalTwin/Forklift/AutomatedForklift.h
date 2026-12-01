@@ -548,7 +548,8 @@ private:
 	float FactoryMapToWorldYaw = 0.f;
 	FVector2D FactoryMapOriginInWorld = FVector2D::ZeroVector;
 	void ScanRackRows();
-	void GoToServicePoint(const FVector& WorldGoal);
+	void GoToServicePoint(const FVector& WorldGoal, bool bUnload = false);
+    bool bServiceUnload = false;
 	TOptional<FVector> FactoryServiceGoal;
 	TOptional<float> FactoryServiceHeading;
 	struct FDockingPoint { FVector Position; float Yaw; float Direction; bool bFinal; };

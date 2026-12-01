@@ -143,7 +143,7 @@ void AAutomatedForklift::UpdateTransportAutomation(float Dt)
     NavigationProgressTime = GetWorld()->GetTimeSeconds();
     NavigationStatus = TEXT("충돌 회피 후진 완료: 경로 재계산 중");
    }
-   else NavigationStatus = TEXT("팔레트 하역 완료: 포크 후퇴 및 2m 이탈");
+   else { NavigationStatus = TEXT("팔레트 하역 완료: 포크 후퇴 및 2m 이탈"); if (TransportCoordinator) TransportCoordinator->FinishJob(true, NavigationStatus); }
    return;
   }
   if (TransportPhaseElapsed > 15.f || (TransportPhaseElapsed > 1.f && FMath::Abs(CurrentForwardSpeedCmPerSec) < 2.f))
@@ -226,7 +226,7 @@ void AAutomatedForklift::BeginNavigationRecovery(const FString& Reason)
 
 void AAutomatedForklift::StopNavigation()
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; bServiceUnload = false;
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
@@ -250,7 +250,7 @@ void AAutomatedForklift::StopNavigation()
 
 bool AAutomatedForklift::SetNavigationGoalFromMapScreen(FVector2D ScreenPosition, float ViewportHeight)
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; bServiceUnload = false;
 	const FBox2D MapRect = SlamMapRect(ViewportHeight);
 	if (!MapRect.IsInside(ScreenPosition)) return false;
 	const auto* S = FindComponentByClass<UForkliftSlamComponent>();
@@ -298,7 +298,7 @@ FBox2D AAutomatedForklift::RackMenuButtonRect(float Width, float Height, int32 S
 
 void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; bServiceUnload = false;
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
@@ -353,17 +353,18 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 	UE_LOG(LogTemp, Log, TEXT("Work station %d: %s"), Index, *NavigationStatus);
 }
 
-void AAutomatedForklift::GoToServicePoint(const FVector& WorldGoal)
+void AAutomatedForklift::GoToServicePoint(const FVector& WorldGoal, bool bUnload)
 {
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	if (!Slam || !NavigationSensor) return;
 	DockingRoute.Reset(); bDockingModeActive = false;
 	FactoryServiceGoal = WorldGoal;
+    bServiceUnload = bUnload;
 	FactoryServiceHeading = -90.f;
 	const FVector Delta = WorldGoal - GetActorLocation();
 	const float Yaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*Slam);
 	SetNavigationGoalInMap(GetNavigationMapPose() + NavRotate(FVector2D(Delta.X, Delta.Y), -Yaw));
-	if (!bNavigationActive) { FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; }
+	if (!bNavigationActive) { FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; bServiceUnload = false; }
 }
 
 bool AAutomatedForklift::SetNavigationGoalInMap(FVector2D Goal, int32 StationIndex)
@@ -721,7 +722,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	const float Now=GetWorld()->GetTimeSeconds();
 	if (S && NavigationMapGeneration != S->GetMapGeneration() && FactoryServiceGoal.IsSet())
 	{
-		const FVector Goal = FactoryServiceGoal.GetValue(); StopNavigation(); GoToServicePoint(Goal); return;
+		const FVector Goal = FactoryServiceGoal.GetValue(); const bool Unload = bServiceUnload; StopNavigation(); GoToServicePoint(Goal, Unload); return;
 	}
 	if (S && NavigationMapGeneration != S->GetMapGeneration() && ActiveWorkStation != INDEX_NONE)
 	{
@@ -754,7 +755,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	if ((!bTrackingFresh && !bBridgingScan && !bUsingFactoryOdometry) || ScanAge > ScanTimeout || Dt > .15f)
 	{
 		if (Dt > .15f)
-			NavigationStatus = FString::Printf(TEXT("정지: 프레임 지연 %.0fms (한도 150ms)"), Dt * 1000.f);
+			NavigationStatus = FString::Printf(TEXT("프레임 지연 대기 %.0fms (한도 150ms): 회복 시 자동 재개"), Dt * 1000.f);
 		else if (ScanAge > ScanTimeout)
 			NavigationStatus = FString::Printf(TEXT("정지: 라이다 스캔 지연 %.2fs (한도 %.2fs)"), ScanAge, ScanTimeout);
 		else
@@ -803,7 +804,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		return;
 	}
 	const FVector2D WorldPosition(GetActorLocation().X, GetActorLocation().Y);
-	if (FactoryServiceGoal.IsSet() && !bCarryingLoad && (bDockingModeActive || FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 650.f))
+	if (FactoryServiceGoal.IsSet() && (!bCarryingLoad || bServiceUnload) && (bDockingModeActive || FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 650.f))
 	{
 		bDockingModeActive = true;
 		UpdateDockingRoute(Dt);

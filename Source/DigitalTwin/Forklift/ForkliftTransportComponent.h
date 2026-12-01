@@ -45,7 +45,13 @@ public:
 	FString GetBatteryDiagnostic() const { return FString::Printf(TEXT("배터리 %.1f%% | %s"), BatteryPercent, *ChargeMessage); }
 private:
 	void Sync();
+    bool bBackgroundPolicyHeld = false;
 	void UpdateBattery(float Dt);
+    bool FindFloorBay(const FString& Id, FVector& Position) const;
+    bool IsFloorBayBlocked(const FVector& Position, const AActor* Ignored = nullptr) const;
+    void ApplyInbound(const TSharedPtr<FJsonObject>& Command);
+    FString LastInboundCommand, InboundStatus, InboundMessage;
+    FString JobDestination;
 	void UpdateChargingStations();
 	int32 ChargingBay = 1;
 	bool bChargingBayAvailable = true;

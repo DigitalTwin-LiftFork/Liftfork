@@ -163,6 +163,64 @@ class TransportTests(unittest.TestCase):
         self.data['session']='truck2'
         self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
 
+    def floor_data(self):
+        self.data['slots'] += [dict(id='INBOUND-01',kind='inbound',occupied=False,pallet='',blocked=False),
+                               dict(id='INBOUND-02',kind='inbound',occupied=False,pallet='',blocked=False),
+                               dict(id='OUTBOUND-01',kind='outbound',occupied=False,pallet='',blocked=False)]
+        self.c.sync(copy.deepcopy(self.data))
+
+    def test_inbound_capacity_ack_and_no_replay(self):
+        self.floor_data()
+        first=self.c.inbound(dict(item='부품',mass_kg=150))
+        second=self.c.inbound(dict(item='완제품',mass_kg=100))
+        self.assertNotEqual(first['bay'],second['bay'])
+        with self.assertRaises(ValueError): self.c.inbound(dict(item='초과',mass_kg=150))
+        command=self.c.sync(copy.deepcopy(self.data))['inbound_command']
+        self.assertEqual(command['id'],first['id'])
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],first['id'])
+        self.data['pallets'].append(dict(id=first['pallet']))
+        self.data['inbound_ack']=dict(id=first['id'],status='spawned',message='생성 완료')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+        self.assertEqual(next(x for x in self.c.state()['receipts'] if x['id']==first['id'])['status'],'spawned')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+
+    def test_inbound_validation_and_false_spawn(self):
+        self.floor_data()
+        for mass in [-1,0,1001,True,float('nan')]:
+            with self.assertRaises(ValueError): self.c.inbound(dict(item='화물',mass_kg=mass))
+        with self.assertRaises(ValueError): self.c.inbound(dict(item='',mass_kg=150))
+        receipt=self.c.inbound(dict(item='화물',mass_kg=150))
+        self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.state()['receipts'][0]['status'],'failed')
+
+    def test_inbound_session_restart_interrupts(self):
+        self.floor_data(); self.c.inbound(dict(item='화물',mass_kg=150))
+        self.c.seen=time.time()-6; self.data['session']='new'
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['inbound_command'])
+        self.assertEqual(self.c.state()['receipts'][0]['status'],'interrupted')
+
+    def test_outbound_reservation_dispatch_and_completion(self):
+        self.floor_data()
+        job=self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))['id']
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='OUTBOUND-01'))
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='INBOUND-01'))
+        self.data.update(loaded='P-001',ready=True)
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['job']['id'],job)
+        self.data.update(loaded='',ready=False,report=dict(id=job,status='completed'))
+        self.data['slots'][-1].update(occupied=True,pallet='P-001')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'],'completed')
+
+    def test_outbound_blocked_and_false_completion(self):
+        self.floor_data();self.data['slots'][-1]['blocked']=True;self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))
+        self.data['slots'][-1]['blocked']=False;self.c.sync(copy.deepcopy(self.data))
+        job=self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))['id']
+        self.data.update(loaded='P-001',ready=True);self.c.sync(copy.deepcopy(self.data))
+        self.data.update(loaded='',ready=False,report=dict(id=job,status='completed'));self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'],'failed')
+
     def test_restart_interrupts_active(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory)/'jobs.sqlite')

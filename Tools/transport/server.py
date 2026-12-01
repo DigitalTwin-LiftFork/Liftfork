@@ -24,6 +24,10 @@ class Coordinator:
           status TEXT NOT NULL, session TEXT, message TEXT NOT NULL DEFAULT '',
           cancel_requested INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL);
         """)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS receipts(
+          id TEXT PRIMARY KEY, pallet TEXT NOT NULL UNIQUE, item TEXT NOT NULL, mass REAL NOT NULL,
+          bay TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', created REAL NOT NULL)""")
+        self.db.execute("UPDATE receipts SET status='interrupted',message='서버 재시작: 생성 여부를 현장에서 확인하세요' WHERE status='pending'")
         # A restarted server never silently re-dispatches a previously assigned job.
         self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
                         "WHERE status IN ('assigned','moving','unloading','withdrawing')", (time.time(),))
@@ -48,7 +52,7 @@ class Coordinator:
             for slot in slots:
                 job = next((j for j in jobs if j["destination"] == slot["id"] and j["status"] not in TERMINAL), None)
                 slot["reserved_by"] = job["id"] if job else None
-            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None}
+            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts ORDER BY created DESC")]}
 
     def create(self, data):
         with self.lock:
@@ -59,8 +63,8 @@ class Coordinator:
             if not any(p["id"] == pallet for p in self.snapshot.get("pallets", [])):
                 raise ValueError("팔레트 번호를 확인하세요")
             slot = next((s for s in self.snapshot.get("slots", []) if s["id"] == destination), None)
-            if slot is None or slot.get("occupied"):
-                raise ValueError("실제 연결된 빈 선반을 선택하세요")
+            if slot is None or slot.get("occupied") or slot.get("blocked") or slot.get("kind") == "inbound":
+                raise ValueError("연결된 빈 선반 또는 출고 자리를 선택하세요")
             jobs = self.rows()
             if any(j["status"] not in TERMINAL and
                    (j["destination"] == destination or j["pallet"] == pallet) for j in jobs):
@@ -71,6 +75,28 @@ class Coordinator:
                             (job_id, pallet, destination, now, now))
             self.db.commit()
             return {"id": job_id}
+
+    def inbound(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("Factory 플레이 연결을 먼저 확인하세요")
+            item = str(data.get("item", "")).strip()
+            mass = data.get("mass_kg")
+            if not item or len(item) > 80:
+                raise ValueError("품목명을 1~80자로 입력하세요")
+            if isinstance(mass, bool) or not isinstance(mass, (int, float)) or not math.isfinite(mass) or not 1 <= mass <= 1000:
+                raise ValueError("상자 무게는 1~1000kg으로 입력하세요 (팔레트 자체 무게 별도)")
+            pending = {row['bay'] for row in self.db.execute("SELECT bay FROM receipts WHERE status='pending'")}
+            bay = next((slot for slot in self.snapshot.get('slots', []) if slot.get('kind') == 'inbound'
+                        and not slot.get('occupied') and not slot.get('blocked') and slot['id'] not in pending), None)
+            if not bay:
+                raise ValueError("입고장에 빈 자리가 없습니다. 기존 팔레트나 지게차를 이동하세요")
+            key = uuid.uuid4().hex
+            pallet = 'IN-' + key[:10].upper()
+            self.db.execute("INSERT INTO receipts(id,pallet,item,mass,bay,session,status,created) VALUES(?,?,?,?,?,?,'pending',?)",
+                            (key, pallet, item, mass, bay['id'], self.session, time.time()))
+            self.db.commit()
+            return {'id': key, 'pallet': pallet, 'bay': bay['id']}
 
     def cancel(self, job_id):
         with self.lock:
@@ -127,7 +153,15 @@ class Coordinator:
             if self.session and session != self.session:
                 self.charging_command = None
                 self.battery_test_command = None
+            self.db.execute("UPDATE receipts SET status='interrupted',message='플레이 재시작: 이전 생성 명령 중단' WHERE status='pending' AND session<>?", (session,))
             self.session = session
+            inbound_ack = data.get('inbound_ack')
+            if isinstance(inbound_ack, dict) and inbound_ack.get('status') in {'spawned', 'failed'}:
+                receipt = self.db.execute("SELECT * FROM receipts WHERE id=? AND session=? AND status='pending'", (inbound_ack.get('id'), session)).fetchone()
+                if receipt:
+                    verified = any(p.get('id') == receipt['pallet'] for p in data.get('pallets', []))
+                    status = 'spawned' if inbound_ack['status'] == 'spawned' and verified else 'failed'
+                    self.db.execute("UPDATE receipts SET status=?,message=? WHERE id=?", (status, str(inbound_ack.get('message', ''))[:500], receipt['id']))
             if self.charging_command and data.get("charge_ack") == self.charging_command["id"]:
                 self.charging_command = None
             if self.battery_test_command and data.get("battery_test_ack") == self.battery_test_command["id"]:
@@ -162,7 +196,8 @@ class Coordinator:
                         current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
                         break
             self.db.commit()
-            return {"job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command}
+            receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
+            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -199,6 +234,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.coordinator.battery_test(data)
             elif self.path == "/api/charging":
                 result = self.server.coordinator.charging(data)
+            elif self.path == "/api/inbound":
+                result = self.server.coordinator.inbound(data)
             elif self.path == "/api/jobs":
                 result = self.server.coordinator.create(data)
             elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):

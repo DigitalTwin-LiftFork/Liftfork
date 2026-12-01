@@ -2,19 +2,25 @@
 <html lang="ko"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Liftfork 운반 작업</title>
 <style>
-body{margin:0;background:#f3f6f7;color:#172b39;font:16px "Malgun Gothic",sans-serif}main{max-width:1180px;margin:40px auto;padding:0 24px}h1{font-size:30px}h2{font-size:22px;margin-top:32px}button,select{font:inherit;padding:10px;border:1px solid #a3b7bf;border-radius:4px}button{background:#006e67;color:white;cursor:pointer}button:disabled{background:#819399;cursor:default}label{display:inline-block;margin:8px 16px 8px 0}table{border-collapse:collapse;width:100%;background:white}td,th{text-align:left;padding:12px;border-bottom:1px solid #dce4e8}.slots{display:grid;grid-template-columns:repeat(12,minmax(55px,1fr));gap:5px}.slot{padding:10px 4px;border:1px solid #ccd7dc;background:white;text-align:center}.occupied{background:#ead2b3}.reserved{background:#c1e3df}.muted{color:#527080}#message{min-height:24px;color:#a23e1b}small{display:block}
+body{margin:0;background:#f3f6f7;color:#172b39;font:16px "Malgun Gothic",sans-serif}main{max-width:1180px;margin:40px auto;padding:0 24px}h1{font-size:30px}h2{font-size:22px;margin-top:32px}button,select,input{font:inherit;padding:10px;border:1px solid #a3b7bf;border-radius:4px}button{background:#006e67;color:white;cursor:pointer}button:disabled{background:#819399;cursor:default}label{display:inline-block;margin:8px 16px 8px 0}table{border-collapse:collapse;width:100%;background:white}td,th{text-align:left;padding:12px;border-bottom:1px solid #dce4e8}.slots{display:grid;grid-template-columns:repeat(12,minmax(55px,1fr));gap:5px}.slot{padding:10px 4px;border:1px solid #ccd7dc;background:white;text-align:center}.occupied{background:#ead2b3}.reserved{background:#c1e3df}.muted{color:#527080}#message{min-height:24px;color:#a23e1b}small{display:block}
 </style><main>
-<h1>공장 운반 작업</h1><p id="connection">연결 확인 중</p><p id="loadStatus" role="status"></p>
+<h1>공장 운반 작업</h1><p id="connection">연결 확인 중</p><p id="loadStatus" role="status"></p><p id="message" role="status"></p>
 <p class="muted">입고 구역에서 팔레트를 수동으로 집으세요. 등록한 팔레트가 운반 높이에 도달하면 해당 작업을 배정합니다.</p>
+<section><h2>입고 등록 · 팔레트와 상자 생성</h2>
+<p class="muted">Factory 실행 중 등록하면 입고장 빈 자리에 상자 포함 팔레트가 생성됩니다. 직접 집은 뒤 아래 보관 운반을 등록하세요. 생성 화물은 현재 플레이에만 유지됩니다.</p>
+<form id="inboundForm"><label>품목명 <input id="inboundItem" maxlength="80" value="입고 자재" required></label><label>상자 무게(kg) <input id="inboundMass" type="number" min="1" max="1000" value="150" required style="width:85px"></label><button id="inboundSubmit">입고 등록 · 생성</button></form>
+<p id="floorStatus" role="status"></p><table><thead><tr><th>팔레트 / 품목</th><th>입고 자리</th><th>생성 상태</th><th>설명</th><th>보관 운반</th></tr></thead><tbody id="receipts"></tbody></table></section>
+<section><h2>출고 운반</h2><p class="muted">출고할 팔레트를 직접 집고 운반 높이로 올린 뒤 등록하세요. 빈 출고 자리로 운반 → 바닥 하역 → 포크 회수와 후진 후 완료 처리합니다.</p>
+<form id="outboundForm"><label>출고 팔레트 <select id="outboundPallet" required></select></label><label>출고 자리 <select id="outboundBay" required></select></label><button id="outboundSubmit">출고장 운반 시작</button></form></section>
 <section><h2>배터리 / 자동 충전</h2><p id="batteryStatus">Factory 배터리 상태 대기</p><progress id="batteryLevel" max="100" value="0"></progress>
 <div><strong>잔량 감소 테스트</strong> <button type="button" id="batteryMinus10">-10%</button> <button type="button" id="batteryMinus1">-1%</button> <button type="button" id="batteryLow">19% 자동 복귀 테스트</button>
 <label>지정 잔량 <input id="batteryTarget" type="number" min="0" max="100" step="0.1" value="19" style="width:75px;padding:8px">%</label><button type="button" id="batteryApply">낮추기</button><p id="batteryTestStatus" role="status"></p></div>
 <button type="button" id="chargeGo">충전소 이동</button> <button type="button" id="chargeCancel">충전 요청 취소</button>
 <p class="muted">접점식 자동 충전 · 20% 이하 복귀 · 방향/위치 정렬 → 접점 및 BMS 승인 → 충전 → 전류 차단·접점 해제 · 기본 실제 시간 1x (전기/BMS 모델은 시뮬레이션)</p></section>
-<form id="form"><label>팔레트 <select id="pallet" required></select></label><label>목적지 선반 (A~C 원자재 / D~F 완제품) <select id="destination" required></select></label><button id="submit">운반 등록</button></form>
-<p id="message" role="status"></p>
+<h2>선반 보관 운반</h2><form id="form"><label>팔레트 <select id="pallet" required></select></label><label>목적지 선반 (A~C 원자재 / D~F 완제품) <select id="destination" required></select></label><button id="submit">운반 등록</button></form>
+
 <h2>1층 공장 구역</h2><p class="muted">입고 → 검사 → 원자재 보관 → 생산 투입 → 완제품 보관 → 출고 · 충전·주차는 별도 구역</p>
-<p class="muted">생산·검사·충전 구역은 작업 공간 표시입니다. 현재 운반 등록 목적지는 기존 선반입니다.</p>
+<p class="muted">생산·검사·충전 구역은 작업 공간 표시입니다. 입고 생성 및 출고 운반은 위에서 등록하며, 선반 보관 운반은 아래에서 목적지를 선택합니다.</p>
 <table><thead><tr><th>구역</th><th>용도</th></tr></thead><tbody id="areas"></tbody></table>
 <h2>선반 현황</h2><label>구역 <select id="zone"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select></label>
 <p class="muted">위에서부터 3층·2층·1층 · 갈색은 사용 중 · 녹색은 작업 예약</p><div class="slots" id="slots"></div>
@@ -23,7 +29,7 @@ body{margin:0;background:#f3f6f7;color:#172b39;font:16px "Malgun Gothic",sans-se
 </main><script>
 const $=id=>document.getElementById(id);
 const names={queued:"집기 대기",assigned:"배정",moving:"이동 중",unloading:"하역 중",withdrawing:"포크 회수",completed:"완료",failed:"실패",cancelled:"취소",interrupted:"중단 확인 필요"};
-let state={slots:[]};
+let state={slots:[]}; const receiptDestinations={};
 function jobReason(j){
  if(j.status!=="queued")return j.message;
  if(!state.online)return "Factory 연결을 기다립니다";
@@ -34,7 +40,7 @@ function jobReason(j){
  if(s.loaded!==j.pallet)return "현재 적재: "+s.loaded+" · 이 작업은 "+j.pallet+" 집기를 기다립니다.";
  if(state.jobs.some(x=>["assigned","moving","unloading","withdrawing"].includes(x.status)))return "진행 중인 운반 작업 완료를 기다립니다";
  const slot=state.slots.find(x=>x.id===j.destination);
- if(!slot||slot.occupied)return "목적지 선반이 비어 있는지 확인하세요";
+ if(!slot||slot.occupied||slot.blocked)return "목적지 선반·출고 자리가 비어 있는지 확인하세요";
  if(!s.ready)return "운반 준비 대기: 포크 높이 15~60cm로 조절하고 기존 자동 동작을 완료하세요";
  return "운반 배정을 기다립니다";
 }
@@ -43,11 +49,30 @@ function cell(row,text){const td=document.createElement("td");td.textContent=tex
 function options(el,values){const old=el.value;el.replaceChildren(...values.map(([value,label])=>new Option(label,value)));if(values.some(v=>v[0]===old))el.value=old}
 async function post(url,data){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const d=await r.json();if(!r.ok)throw Error(d.error);return d}
 function renderSlots(){const z=$("zone").value;$("slots").replaceChildren();for(let tier=2;tier>=0;tier--)for(let bay=1;bay<=12;bay++){const id=z+"-"+String(tier*12+bay).padStart(2,"0"),s=state.slots.find(s=>s.id===id);const d=document.createElement("div");d.className="slot"+(s?.occupied?" occupied":s?.reserved_by?" reserved":"");d.textContent=id;d.title=s?.pallet||s?.reserved_by||"비어 있음";$("slots").append(d)}}
+function renderLogistics(){
+ const pallets=state.snapshot?.pallets||[],receipts=state.receipts||[];
+ $("inboundSubmit").disabled=$("outboundSubmit").disabled=!state.online;
+ options($("outboundPallet"),pallets.filter(p=>!p.location?.includes("출고 대기")).map(p=>[p.id,p.id+" · "+p.location]));
+ options($("outboundBay"),state.slots.filter(s=>s.kind==="outbound"&&!s.occupied&&!s.blocked&&!s.reserved_by).map(s=>[s.id,s.id]));
+ $("outboundSubmit").disabled=!state.online||!$("outboundBay").value||!$("outboundPallet").value;
+ $("floorStatus").textContent=state.slots.filter(s=>s.kind).map(s=>s.id+": "+(s.pallet||s.reserved_by&&"운반 예약"||s.blocked&&"차량·장애물 있음"||"비어 있음")).join(" / ");
+ $("receipts").replaceChildren();
+ for(const receipt of receipts){
+  const p=pallets.find(p=>p.id===receipt.pallet),tr=document.createElement("tr");
+  cell(tr,receipt.pallet+" / "+receipt.item+" / "+receipt.mass+"kg");cell(tr,receipt.bay);
+  cell(tr,({pending:"생성 요청 중",spawned:p?"생성 완료":"현재 플레이에 없음",failed:"생성 실패",interrupted:"현장 확인 필요"})[receipt.status]||receipt.status);
+  cell(tr,p?.location||receipt.message);const td=cell(tr,"");
+  const select=document.createElement("select"); options(select,state.slots.filter(s=>!s.kind&&!s.occupied&&!s.reserved_by).map(s=>[s.id,s.id])); if(receiptDestinations[receipt.id]&&[...select.options].some(o=>o.value===receiptDestinations[receipt.id]))select.value=receiptDestinations[receipt.id]; select.onchange=()=>receiptDestinations[receipt.id]=select.value; td.append(select); const b=document.createElement("button");b.textContent="보관 운반 시작";
+  b.disabled=!state.online||!p||!select.value||state.jobs.some(j=>j.pallet===receipt.pallet&&!["completed","failed","cancelled","interrupted"].includes(j.status));
+  b.onclick=async()=>{try{await post("/api/jobs",{pallet:receipt.pallet,destination:select.value});$("message").textContent=receipt.pallet+" → "+select.value+" 보관 등록 · 직접 집으면 출발합니다";await refresh()}catch(e){$("message").textContent=e.message}};
+  td.append(b);$("receipts").append(tr);
+ }
+}
 async function refresh(){try{const r=await fetch("/api/state");state=await r.json();$("loadStatus").textContent=state.online?("현재 적재: "+(state.snapshot.loaded||"없음")+" · "+(state.snapshot.ready?"운반 준비 완료":"수동 집기 / 운반 준비 대기")):"";$("connection").textContent=state.online?"지게차 연결됨 · "+(state.snapshot.message||"대기"):"지게차 연결 대기 · Factory 플레이를 시작하세요";$("submit").disabled=!state.online;
 options($("pallet"),(state.snapshot?.pallets||[]).map(p=>[p.id,p.id+" · "+p.location]));
-options($("destination"),state.slots.filter(s=>!s.occupied&&!s.reserved_by).map(s=>[s.id,s.id]));
+options($("destination"),state.slots.filter(s=>!s.kind&&!s.occupied&&!s.reserved_by).map(s=>[s.id,s.id]));
 $("areas").replaceChildren();for(const a of state.snapshot?.areas||[]){const tr=document.createElement("tr");const label=cell(tr,a.name);label.style.borderLeft="6px solid "+a.color;cell(tr,a.purpose);$("areas").append(tr)}
-renderBattery();renderSlots();$("jobs").replaceChildren();for(const j of state.jobs){const tr=document.createElement("tr");cell(tr,j.pallet);cell(tr,j.destination);cell(tr,names[j.status]||j.status);cell(tr,jobReason(j));const td=cell(tr,"");if(!["completed","failed","cancelled","interrupted"].includes(j.status)){const b=document.createElement("button");b.textContent=j.cancel_requested?"취소 요청됨":"취소";b.disabled=!!j.cancel_requested;b.onclick=async()=>{try{await post("/api/jobs/"+j.id+"/cancel",{});await refresh()}catch(e){$("message").textContent=e.message}};td.append(b)}$("jobs").append(tr)}
+renderLogistics();renderBattery();renderSlots();$("jobs").replaceChildren();for(const j of state.jobs){const tr=document.createElement("tr");cell(tr,j.pallet);cell(tr,j.destination);cell(tr,names[j.status]||j.status);cell(tr,jobReason(j));const td=cell(tr,"");if(!["completed","failed","cancelled","interrupted"].includes(j.status)){const b=document.createElement("button");b.textContent=j.cancel_requested?"취소 요청됨":"취소";b.disabled=!!j.cancel_requested;b.onclick=async()=>{try{await post("/api/jobs/"+j.id+"/cancel",{});await refresh()}catch(e){$("message").textContent=e.message}};td.append(b)}$("jobs").append(tr)}
 $("inventory").replaceChildren();for(const p of state.snapshot?.pallets||[]){const tr=document.createElement("tr");cell(tr,p.id);cell(tr,p.location);$("inventory").append(tr)}
 }catch(e){$("connection").textContent="서버 연결 끊김";$("submit").disabled=true}}
 $("form").onsubmit=async e=>{e.preventDefault();try{await post("/api/jobs",{pallet:$("pallet").value,destination:$("destination").value});$("message").textContent="운반 작업을 등록했습니다";await refresh()}catch(e){$("message").textContent=e.message}};
@@ -57,5 +82,7 @@ $("batteryMinus10").onclick=()=>lowerBattery(Math.max(0,state.snapshot.battery.p
 $("batteryMinus1").onclick=()=>lowerBattery(Math.max(0,state.snapshot.battery.percent-1));
 $("batteryLow").onclick=()=>lowerBattery(Math.min(19,state.snapshot.battery.percent));
 $("batteryApply").onclick=()=>lowerBattery($("batteryTarget").valueAsNumber);
+$("inboundForm").onsubmit=async e=>{e.preventDefault();$("inboundSubmit").disabled=true;try{const r=await post("/api/inbound",{item:$("inboundItem").value,mass_kg:$("inboundMass").valueAsNumber});$("message").textContent=r.pallet+" · "+r.bay+" 생성 요청됨";await refresh()}catch(e){$("message").textContent=e.message;$("inboundSubmit").disabled=!state.online}};
+$("outboundForm").onsubmit=async e=>{e.preventDefault();try{await post("/api/jobs",{pallet:$("outboundPallet").value,destination:$("outboundBay").value});$("message").textContent="출고 운반 등록 · 선택한 팔레트를 집으면 출발합니다";await refresh()}catch(e){$("message").textContent=e.message}};
 $("zone").onchange=renderSlots;refresh();setInterval(refresh,1500);
 </script></html>

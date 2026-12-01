@@ -19,6 +19,43 @@
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 
+#include "HAL/IConsoleManager.h"
+#if WITH_EDITOR
+#include "Editor/EditorPerformanceSettings.h"
+#endif
+
+namespace
+{
+int32 ActiveTransportSimulations = 0;
+int32 PreviousIdleMode = 0, PreviousSlateThrottle = 0;
+#if WITH_EDITOR
+bool PreviousEditorThrottle = false;
+#endif
+void SetTransportBackgroundPolicy(bool Active)
+{
+    if (Active ? ++ActiveTransportSimulations != 1 : --ActiveTransportSimulations != 0) return;
+    IConsoleVariable* Idle = IConsoleManager::Get().FindConsoleVariable(TEXT("t.IdleWhenNotForeground"));
+    IConsoleVariable* Slate = IConsoleManager::Get().FindConsoleVariable(TEXT("Slate.bAllowThrottling"));
+    if (Active)
+    {
+        if (Idle) PreviousIdleMode = Idle->GetInt();
+        if (Slate) PreviousSlateThrottle = Slate->GetInt();
+#if WITH_EDITOR
+        auto* Settings = GetMutableDefault<UEditorPerformanceSettings>();
+        PreviousEditorThrottle = Settings->bThrottleCPUWhenNotForeground;
+        Settings->bThrottleCPUWhenNotForeground = false;
+#endif
+    }
+#if WITH_EDITOR
+    else GetMutableDefault<UEditorPerformanceSettings>()->bThrottleCPUWhenNotForeground = PreviousEditorThrottle;
+#endif
+    if (Idle) Idle->Set(Active ? 0 : PreviousIdleMode, ECVF_SetByCode);
+    if (Slate) Slate->Set(Active ? 0 : PreviousSlateThrottle, ECVF_SetByCode);
+    UE_LOG(LogTemp, Log, TEXT("Transport background policy: active=%d idle=%d slate=%d"), Active, Idle ? Idle->GetInt() : -1, Slate ? Slate->GetInt() : -1);
+}
+}
+
+
 UForkliftTransportComponent::UForkliftTransportComponent()
 {
 	PrimaryComponentTick.bCanEverTick = true;
@@ -28,6 +65,7 @@ UForkliftTransportComponent::UForkliftTransportComponent()
 void UForkliftTransportComponent::BeginPlay()
 {
 	Super::BeginPlay();
+    if (GetWorld()->IsGameWorld()) { SetTransportBackgroundPolicy(true); bBackgroundPolicyHeld = true; }
 	Forklift = Cast<AAutomatedForklift>(GetOwner());
 	BatteryPercent = FMath::Clamp(InitialBatteryPercent, 0.f, 100.f);
 	FParse::Value(FCommandLine::Get(), TEXT("BatteryInitialPercent="), BatteryPercent);
@@ -279,6 +317,7 @@ void UForkliftTransportComponent::UpdateBattery(float Dt)
 void UForkliftTransportComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
 	GetWorld()->GetTimerManager().ClearTimer(PollTimer);
+    if (bBackgroundPolicyHeld) { SetTransportBackgroundPolicy(false); bBackgroundPolicyHeld = false; }
 	Super::EndPlay(Reason);
 }
 
@@ -475,6 +514,49 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 	UE_LOG(LogTemp, Log, TEXT("Single-floor factory ready: 7 zones, 216 rack slots, central aisle preserved"));
 }
 
+bool UForkliftTransportComponent::FindFloorBay(const FString& Id, FVector& Position) const
+{
+    for (const FFactoryArea& Area : FactoryAreas)
+        for (int32 Bay = 1; Bay <= 2; ++Bay)
+            if ((Area.Id == TEXT("INBOUND") || Area.Id == TEXT("OUTBOUND")) && Id == FString::Printf(TEXT("%s-%02d"), *Area.Id, Bay))
+            { Position = FVector(Area.Bounds.GetCenter().X + (Bay == 1 ? -300.f : 300.f), Area.Bounds.GetCenter().Y + 100.f, ChargingFloorZ + 1.f); return true; }
+    return false;
+}
+
+bool UForkliftTransportComponent::IsFloorBayBlocked(const FVector& Position, const AActor* Ignored) const
+{
+    FCollisionQueryParams Params(SCENE_QUERY_STAT(TransportFloorBay), false);
+    if (Ignored) Params.AddIgnoredActor(Ignored);
+    FCollisionObjectQueryParams Objects;
+    Objects.AddObjectTypesToQuery(ECC_WorldStatic); Objects.AddObjectTypesToQuery(ECC_WorldDynamic);
+    Objects.AddObjectTypesToQuery(ECC_PhysicsBody); Objects.AddObjectTypesToQuery(ECC_Pawn);
+    return GetWorld()->OverlapAnyTestByObjectType(Position + FVector(0,0,54), FQuat::Identity, Objects, FCollisionShape::MakeBox(FVector(65,65,52)), Params);
+}
+
+void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Command)
+{
+    const FString Id = Command->GetStringField(TEXT("id"));
+    if (Id == LastInboundCommand) return;
+    LastInboundCommand = Id;
+    InboundStatus = TEXT("failed");
+    const FString Pallet = Command->GetStringField(TEXT("pallet"));
+    const FString Bay = Command->GetStringField(TEXT("bay"));
+    const double Mass = Command->GetNumberField(TEXT("mass"));
+    for (TActorIterator<APallet> It(GetWorld()); It; ++It)
+        if (PalletId(*It) == Pallet) { InboundStatus = TEXT("spawned"); InboundMessage = TEXT("이미 생성된 입고 팔레트 확인"); return; }
+    FVector Position;
+    if (!Bay.StartsWith(TEXT("INBOUND-")) || !FindFloorBay(Bay, Position) || !FMath::IsFinite(Mass) || Mass < 1 || Mass > 1000 || IsFloorBayBlocked(Position))
+    { InboundMessage = TEXT("입고 생성 실패: 입고 자리의 팔레트·차량·장애물 또는 무게 확인"); return; }
+    const FTransform Transform(FRotator(0,-90,0), Position);
+    APallet* Actor = GetWorld()->SpawnActorDeferred<APallet>(APallet::StaticClass(), Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+    if (!Actor) { InboundMessage = TEXT("입고 팔레트 생성 실패"); return; }
+    Actor->PalletId = FName(*Pallet); Actor->bHasCargo = true; Actor->CargoMassKg = Mass;
+    Actor->Tags.Add(TEXT("TransportInbound"));
+    Actor->FinishSpawning(Transform);
+    InboundStatus = TEXT("spawned"); InboundMessage = Bay + TEXT(" 상자 포함 팔레트 생성 완료 · 직접 집은 후 보관 운반을 등록하세요");
+    UE_LOG(LogTemp,Log,TEXT("Inbound spawned: %s bay=%s cargo=%.1fkg"),*Pallet,*Bay,Mass);
+}
+
 void UForkliftTransportComponent::Sync()
 {
 	AAutomatedForklift* Truck = Forklift.Get();
@@ -490,7 +572,11 @@ void UForkliftTransportComponent::Sync()
 			JobStatus = Truck->RackDropPhase == AAutomatedForklift::ERackDropPhase::Withdraw ||
 				Truck->RackDropPhase == AAutomatedForklift::ERackDropPhase::Stow ? TEXT("withdrawing") : TEXT("unloading");
 		}
-		else if (!Truck->bNavigationActive && Truck->PendingWorkStation == INDEX_NONE)
+		else if (Truck->TransportPhase != AAutomatedForklift::ETransportPhase::None)
+        {
+            JobStatus = Truck->TransportPhase == AAutomatedForklift::ETransportPhase::BackOut ? TEXT("withdrawing") : TEXT("unloading");
+        }
+        else if (!Truck->bNavigationActive && Truck->PendingWorkStation == INDEX_NONE)
 			FinishJob(false, Truck->NavigationStatus);
 		else if (Truck->bNavigationActive) JobStatus = TEXT("moving");
 	}
@@ -507,8 +593,20 @@ void UForkliftTransportComponent::Sync()
 	Payload->SetBoolField(TEXT("ready"), bReady);
 	Payload->SetStringField(TEXT("charge_ack"), LastChargeCommand);
 	Payload->SetStringField(TEXT("battery_test_ack"), LastBatteryTestCommand);
+    if (!LastInboundCommand.IsEmpty())
+    {
+        TSharedRef<FJsonObject> Ack = MakeShared<FJsonObject>();
+        Ack->SetStringField(TEXT("id"), LastInboundCommand); Ack->SetStringField(TEXT("status"), InboundStatus); Ack->SetStringField(TEXT("message"), InboundMessage);
+        Payload->SetObjectField(TEXT("inbound_ack"), Ack);
+    }
 	TSharedRef<FJsonObject> Battery = MakeShared<FJsonObject>();
 	Battery->SetNumberField(TEXT("percent"), BatteryPercent);
+    Battery->SetNumberField(TEXT("simulation_frame_ms"), GetWorld()->GetDeltaSeconds()*1000.f);
+#if WITH_EDITOR
+    Battery->SetBoolField(TEXT("background_throttle_disabled"), !GetDefault<UEditorPerformanceSettings>()->bThrottleCPUWhenNotForeground);
+#else
+    Battery->SetBoolField(TEXT("background_throttle_disabled"), true);
+#endif
 	Battery->SetNumberField(TEXT("travel_speed_cm_s"), FMath::Abs(Truck->CurrentForwardSpeedCmPerSec));
 	Battery->SetNumberField(TEXT("world_x_cm"), Truck->GetActorLocation().X);
 	Battery->SetNumberField(TEXT("world_y_cm"), Truck->GetActorLocation().Y);
@@ -570,6 +668,24 @@ void UForkliftTransportComponent::Sync()
 			Entry->SetStringField(TEXT("pallet"), Occupant);
 			Slots.Add(MakeShared<FJsonValueObject>(Entry));
 		}
+    for (const TCHAR* AreaId : {TEXT("INBOUND"), TEXT("OUTBOUND")})
+        for (int32 Bay = 1; Bay <= 2; ++Bay)
+        {
+            const FString Id = FString::Printf(TEXT("%s-%02d"), AreaId, Bay);
+            FVector Position; if (!FindFloorBay(Id, Position)) continue;
+            FString Occupant;
+            for (AActor* Pallet : Pallets)
+            {
+                if (Truck->IsSupportedPallet(Pallet)) continue;
+                const FVector P = Pallet->GetActorLocation();
+                if (FMath::Abs(P.X-Position.X) <= 140 && FMath::Abs(P.Y-Position.Y) <= 180 && FMath::Abs(P.Z-Position.Z) <= 20)
+                { Occupant=PalletId(Pallet); Locations.Add(Pallet,Id); }
+            }
+            TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
+            Entry->SetStringField(TEXT("id"),Id); Entry->SetStringField(TEXT("kind"),FString(AreaId).ToLower());
+            Entry->SetBoolField(TEXT("occupied"),!Occupant.IsEmpty()); Entry->SetBoolField(TEXT("blocked"),IsFloorBayBlocked(Position)); Entry->SetStringField(TEXT("pallet"),Occupant);
+            Slots.Add(MakeShared<FJsonValueObject>(Entry));
+        }
 	Payload->SetArrayField(TEXT("slots"), Slots);
 	TArray<TSharedPtr<FJsonValue>> Areas;
 	for (const FFactoryArea& Area : FactoryAreas)
@@ -591,8 +707,9 @@ void UForkliftTransportComponent::Sync()
 	{
 		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
 		Entry->SetStringField(TEXT("id"), PalletId(Pallet));
+        if (const APallet* Standard = Cast<APallet>(Pallet)) { Entry->SetBoolField(TEXT("has_cargo"), Standard->bHasCargo); Entry->SetNumberField(TEXT("mass_kg"), Standard->GetConfiguredMassKg()); }
 		Entry->SetStringField(TEXT("location"), Truck->IsSupportedPallet(Pallet) ? TEXT("지게차 적재") :
-			Locations.Contains(Pallet) ? Locations[Pallet] + (Locations[Pallet][0] <= TCHAR('C') ? TEXT(" / 원자재 보관") : TEXT(" / 완제품 보관")) : FindFactoryArea(Pallet->GetActorLocation()));
+			Locations.Contains(Pallet) ? Locations[Pallet] + (Locations[Pallet].StartsWith(TEXT("INBOUND")) ? TEXT(" / 입고 대기") : Locations[Pallet].StartsWith(TEXT("OUTBOUND")) ? TEXT(" / 출고 대기") : Locations[Pallet][0] <= TCHAR('C') ? TEXT(" / 원자재 보관") : TEXT(" / 완제품 보관")) : FindFactoryArea(Pallet->GetActorLocation()));
 		Inventory.Add(MakeShared<FJsonValueObject>(Entry));
 	}
 	Payload->SetArrayField(TEXT("pallets"), Inventory);
@@ -650,6 +767,8 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	AAutomatedForklift* Truck = Forklift.Get();
 	if (!Truck || !Response.IsValid()) return;
 	ConnectionStatus = TEXT("운반 서버 연결됨 · ") + ServerUrl;
+    const TSharedPtr<FJsonObject>* Inbound = nullptr;
+    if (Response->TryGetObjectField(TEXT("inbound_command"), Inbound) && Inbound && Inbound->IsValid()) ApplyInbound(*Inbound);
 	const TSharedPtr<FJsonObject>* BatteryTest = nullptr;
 	if (Response->TryGetObjectField(TEXT("battery_test_command"), BatteryTest) && BatteryTest && BatteryTest->IsValid())
 	{
@@ -704,9 +823,10 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	const FString Destination = (*Job)->GetStringField(TEXT("destination"));
 	JobId = Id;
 	JobPallet = Pallet;
+    JobDestination = Destination;
 	JobStatus = TEXT("assigned");
 	if (Truck->SupportedLoadActors.Num() != 1 || PalletId(Truck->SupportedLoadActors[0].Get()) != Pallet ||
-		Destination.Len() != 4 || Destination[1] != TCHAR('-') ||
+		(!Destination.StartsWith(TEXT("OUTBOUND-")) && (Destination.Len() != 4 || Destination[1] != TCHAR('-'))) ||
 		Truck->IsNavigationActive() || Truck->PendingWorkStation != INDEX_NONE ||
 		Truck->RackDropPhase != AAutomatedForklift::ERackDropPhase::Idle ||
 		Truck->TransportPhase != AAutomatedForklift::ETransportPhase::None ||
@@ -715,6 +835,20 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 		FinishJob(false, TEXT("배정 팔레트 또는 목적지 확인 실패"));
 		return;
 	}
+    if (Destination.StartsWith(TEXT("OUTBOUND-")))
+    {
+        FVector Position;
+        if (!FindFloorBay(Destination, Position) || IsFloorBayBlocked(Position, Truck->SupportedLoadActors[0].Get()))
+        { FinishJob(false, TEXT("출고 자리 장애물 또는 팔레트 확인 필요")); return; }
+        const FVector LoadOffset = Truck->GetActorTransform().InverseTransformPosition(Truck->SupportedLoadActors[0]->GetActorLocation());
+        FVector Goal = Position - FRotator(0,-90,0).RotateVector(FVector(LoadOffset.X,LoadOffset.Y,0));
+        Goal.Z = Truck->GetActorLocation().Z;
+        bDispatched = true; bSawDrop = false;
+        Truck->GoToServicePoint(Goal, true);
+        if (!Truck->IsNavigationActive()) FinishJob(false, Truck->NavigationStatus);
+        else JobStatus = TEXT("moving");
+        return;
+    }
 	const int32 Row = Destination[0] - TCHAR('A');
 	const int32 Slot = FCString::Atoi(*Destination.Mid(2)) - 1;
 	if (Row < 0 || Row >= 6 || Slot < 0 || Slot >= 36)

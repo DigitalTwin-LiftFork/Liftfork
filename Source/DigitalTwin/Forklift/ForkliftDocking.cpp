@@ -1,4 +1,5 @@
 #include "Forklift/AutomatedForklift.h"
+#include "Forklift/Pallet.h"
 #include "Forklift/ForkliftTransportComponent.h"
 #include "Components/BoxComponent.h"
 #include "Engine/World.h"
@@ -71,6 +72,8 @@ TArray<FDockCandidate> Connections(const FVector& Start, double StartYaw, const 
 bool AAutomatedForklift::IsDockingPoseClear(const FVector& Position, float YawDegrees) const
 {
     FCollisionQueryParams Params(SCENE_QUERY_STAT(DockingPose), false, this);
+    for (const auto& Load : SupportedLoadActors) if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
+    if (IsValid(CarriedPallet.Get())) Params.AddIgnoredActor(CarriedPallet.Get());
     FCollisionObjectQueryParams Objects;
     Objects.AddObjectTypesToQuery(ECC_WorldStatic); Objects.AddObjectTypesToQuery(ECC_WorldDynamic); Objects.AddObjectTypesToQuery(ECC_PhysicsBody);
     FHitResult Floor;
@@ -82,6 +85,13 @@ bool AAutomatedForklift::IsDockingPoseClear(const FVector& Position, float YawDe
         const FTransform Relative = Part->GetComponentTransform().GetRelativeTransform(GetActorTransform());
         const FTransform End = Relative * Pose;
         if (GetWorld()->OverlapAnyTestByObjectType(End.GetLocation(), End.GetRotation(), Objects, FCollisionShape::MakeBox(Part->GetScaledBoxExtent()), Params)) return false;
+    }
+    TArray<UBoxComponent*> LoadShapes;
+    GetSupportedPalletShapes(LoadShapes);
+    for (const UBoxComponent* Shape : LoadShapes)
+    {
+        const FTransform End = Shape->GetComponentTransform().GetRelativeTransform(GetActorTransform()) * Pose;
+        if (GetWorld()->OverlapAnyTestByObjectType(End.GetLocation(), End.GetRotation(), Objects, FCollisionShape::MakeBox(Shape->GetScaledBoxExtent()), Params)) return false;
     }
     return true;
 }
@@ -156,7 +166,7 @@ void AAutomatedForklift::UpdateDockingRoute(float Dt)
     const float GoalDistance=FVector::Dist2D(GetActorLocation(),FactoryServiceGoal.GetValue());
     const float GoalAngle=FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw,FactoryServiceHeading.GetValue()));
     if (End==DockingRoute.Num()-1 && GoalDistance<1.5f && GoalAngle<=(TransportCoordinator ? TransportCoordinator->ContactYawToleranceDeg : 3.f))
-    { StopNavigation(); NavigationStatus=TEXT("충전 접점 정렬 완료"); return; }
+    { const bool Unload = bServiceUnload; StopNavigation(); if (Unload) BeginTransportUnload(INDEX_NONE); else NavigationStatus=TEXT("충전 접점 정렬 완료"); return; }
     if (FVector::Dist2D(DockingProgressPosition,GetActorLocation())>5.f) { DockingProgressPosition=GetActorLocation(); DockingProgressTime=GetWorld()->GetTimeSeconds(); }
     if (GetWorld()->GetTimeSeconds()-DockingProgressTime>10.f)
     { StopNavigation(); NavigationStatus=TEXT("충전 도킹 중단: 정렬 경로 추종 진행 없음"); return; }
@@ -182,5 +192,5 @@ void AAutomatedForklift::UpdateDockingRoute(float Dt)
         { StopNavigation(); NavigationStatus=TEXT("충전 도킹 중단: 정렬 경로에 장애물 감지"); return; }
     DriveInput=SignedSpeed/FMath::Max(1.f,Direction>0 ? Motion.ForwardSpeedCmPerSec : Motion.ReverseSpeedCmPerSec);
     SteerInput=Steering;
-    NavigationStatus=FString::Printf(TEXT("충전 도킹 %s: %.0fcm/s · 위치 %.1fcm / 방향 %.1f도"),Direction<0 ? TEXT("후진 정렬") : Final ? TEXT("직선 진입") : TEXT("회전 정렬"),Speed,GoalDistance,GoalAngle);
+    NavigationStatus=FString::Printf(TEXT("접근 정렬 %s: %.0fcm/s · 위치 %.1fcm / 방향 %.1f도"),Direction<0 ? TEXT("후진 정렬") : Final ? TEXT("직선 진입") : TEXT("회전 정렬"),Speed,GoalDistance,GoalAngle);
 }
