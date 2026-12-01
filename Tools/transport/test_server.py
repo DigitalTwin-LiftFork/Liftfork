@@ -110,6 +110,59 @@ class TransportTests(unittest.TestCase):
         for phase in ['connecting','charging','disconnecting']:
             self.data.update(ready=True,loaded='P-001',battery=dict(percent=80,low_threshold=20,state=phase))
             self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+    def battery_snapshot(self):
+        self.data['battery'] = dict(percent=80,state='idle',test_adjustment_allowed=True)
+        self.c.sync(copy.deepcopy(self.data))
+
+    def test_battery_test_command_ack(self):
+        self.battery_snapshot()
+        command=self.c.battery_test(dict(percent=19))
+        for _ in range(2):
+            result=self.c.sync(copy.deepcopy(self.data))
+            self.assertEqual(result['battery_test_command']['id'],command['id'])
+            self.assertEqual(result['battery_test_command']['percent'],19)
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=18))
+        self.data['battery_test_ack']=command['id']
+        self.data['battery']['percent']=19
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
+        self.assertFalse(self.c.state()['battery_test_pending'])
+
+    def test_battery_test_rejects_invalid_or_increasing_values(self):
+        self.battery_snapshot()
+        for value in [None,True,'19',-1,101,float('nan'),float('inf'),81]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError): self.c.battery_test(dict(percent=value))
+
+    def test_battery_test_rejects_connected_charger(self):
+        self.battery_snapshot()
+        for phase in ['connecting','charging','disconnecting']:
+            self.data['battery']['state']=phase
+            self.c.sync(copy.deepcopy(self.data))
+            with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+        self.data['battery'].update(state='idle',contacts_connected=True)
+        self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+
+    def test_battery_test_requires_live_telemetry(self):
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+        self.battery_snapshot()
+        self.c.seen=time.time()-6
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+
+    def test_pending_battery_test_blocks_dispatch(self):
+        self.battery_snapshot()
+        self.job()
+        self.c.battery_test(dict(percent=19))
+        self.data.update(ready=True,loaded='P-001')
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+
+    def test_battery_test_not_replayed_into_new_session(self):
+        self.battery_snapshot()
+        self.c.battery_test(dict(percent=19))
+        self.c.seen=time.time()-6
+        self.data['session']='truck2'
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
+
     def test_restart_interrupts_active(self):
         with tempfile.TemporaryDirectory() as directory:
             path = str(Path(directory)/'jobs.sqlite')

@@ -551,6 +551,15 @@ private:
 	void GoToServicePoint(const FVector& WorldGoal);
 	TOptional<FVector> FactoryServiceGoal;
 	TOptional<float> FactoryServiceHeading;
+	struct FDockingPoint { FVector Position; float Yaw; float Direction; bool bFinal; };
+	TArray<FDockingPoint> DockingRoute;
+	int32 DockingRouteIndex = 0;
+    bool bDockingModeActive = false;
+	FVector DockingProgressPosition = FVector::ZeroVector;
+	float DockingProgressTime = 0.f;
+	bool IsDockingPoseClear(const FVector& Position, float YawDegrees) const;
+	bool PlanDockingRoute();
+	void UpdateDockingRoute(float Dt);
 	void ResolveWorkStations(const class UForkliftSlamComponent& Slam, const FVector2D& Start);
 	bool IsFactoryAisleClear(const FVector& Position, float Radius) const;
 	TArray<FVector2D> ExplorationVisited;

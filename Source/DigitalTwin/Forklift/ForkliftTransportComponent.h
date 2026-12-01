@@ -20,6 +20,7 @@ public:
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="1")) float BatteryCapacityKWh = 12.f;
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="1")) float BatteryTimeScale = 1.f;
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="1")) float ChargePowerKW = 12.f;
+	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin="30", ClampMax="195")) float ChargingReturnCruiseCmPerSec = 120.f;
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="5", ClampMax="40")) float LowBatteryPercent = 20.f;
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="50", ClampMax="100")) float ChargeTargetPercent = 90.f;
 	UPROPERTY(EditAnywhere, Category="Charging station") bool bChargerPowered = true;
@@ -29,6 +30,8 @@ public:
 	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin="1", ClampMax="20")) float ContactLongitudinalToleranceCm = 5.f;
 	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin=".5", ClampMax="10")) float ContactYawToleranceDeg = 3.f;
 	bool IsChargingMotionLocked() const;
+	bool LowerBatteryForTest(float RequestedPercent);
+	static FBox2D BatteryPanelRect(float ViewWidth);
 	void ApplyChargingInterlock();
 	float GetChargePowerKW() const { return DeliveredChargePowerKW; }
 	virtual void EndPlay(const EEndPlayReason::Type Reason) override;
@@ -43,11 +46,16 @@ public:
 private:
 	void Sync();
 	void UpdateBattery(float Dt);
+	void UpdateChargingStations();
+	int32 ChargingBay = 1;
+	bool bChargingBayAvailable = true;
 	void RequestCharging(bool bCancel);
 	float BatteryPercent = 80.f;
 	FString ChargeState = TEXT("idle");
 	FString ChargeMessage = TEXT("배터리 정상");
 	FString LastChargeCommand;
+	FString LastBatteryTestCommand;
+	FString BatteryTestMessage = TEXT("잔량 감소 테스트 대기");
 	bool bChargeRequested = false, bAutoChargeSuppressed = false;
 	float ChargeRetryAt = 0.f;
 	FVector ChargingDock = FVector::ZeroVector;

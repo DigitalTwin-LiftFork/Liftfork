@@ -6,8 +6,8 @@ assert level.load_level('/Game/DigitalTwin/Factory')
 actors=unreal.get_editor_subsystem(unreal.EditorActorSubsystem).get_all_level_actors()
 signs=[a for a in actors if 'FactoryZoneLayout' in [str(t) for t in a.tags]
        and isinstance(a,unreal.TextRenderActor)]
-assert len(signs)==16, len(signs)
-assert len({(a.get_actor_location().x,a.get_actor_location().y,a.get_actor_location().z) for a in signs})==16
+assert len(signs)==18, len(signs)
+assert len({(a.get_actor_location().x,a.get_actor_location().y,a.get_actor_location().z) for a in signs})==18
 assert all(abs(a.get_actor_rotation().yaw-90)<.1 for a in signs)
 decks=[]
 for a in actors:

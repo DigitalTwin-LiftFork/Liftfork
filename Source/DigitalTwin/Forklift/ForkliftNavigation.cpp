@@ -226,7 +226,7 @@ void AAutomatedForklift::BeginNavigationRecovery(const FString& Reason)
 
 void AAutomatedForklift::StopNavigation()
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset();
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
@@ -250,7 +250,7 @@ void AAutomatedForklift::StopNavigation()
 
 bool AAutomatedForklift::SetNavigationGoalFromMapScreen(FVector2D ScreenPosition, float ViewportHeight)
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset();
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
 	const FBox2D MapRect = SlamMapRect(ViewportHeight);
 	if (!MapRect.IsInside(ScreenPosition)) return false;
 	const auto* S = FindComponentByClass<UForkliftSlamComponent>();
@@ -298,7 +298,7 @@ FBox2D AAutomatedForklift::RackMenuButtonRect(float Width, float Height, int32 S
 
 void AAutomatedForklift::GoToStation(int32 Index, int32 Slot)
 {
-	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset();
+	FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false;
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
@@ -357,12 +357,13 @@ void AAutomatedForklift::GoToServicePoint(const FVector& WorldGoal)
 {
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	if (!Slam || !NavigationSensor) return;
+	DockingRoute.Reset(); bDockingModeActive = false;
 	FactoryServiceGoal = WorldGoal;
 	FactoryServiceHeading = -90.f;
 	const FVector Delta = WorldGoal - GetActorLocation();
 	const float Yaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*Slam);
 	SetNavigationGoalInMap(GetNavigationMapPose() + NavRotate(FVector2D(Delta.X, Delta.Y), -Yaw));
-	if (!bNavigationActive) { FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); }
+	if (!bNavigationActive) { FactoryServiceGoal.Reset(); FactoryServiceHeading.Reset(); DockingRoute.Reset(); bDockingModeActive = false; }
 }
 
 bool AAutomatedForklift::SetNavigationGoalInMap(FVector2D Goal, int32 StationIndex)
@@ -774,6 +775,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	if (NavigationTrackingWaitStart>=0.f)
 	{
 		NavigationProgressTime=Now;
+		if (bDockingModeActive) DockingProgressTime=Now;
 		NavigationTrackingWaitStart=-1.f;
 	}
 	const bool bCarryingLoad = CarriedPallet || bIsLoaded;
@@ -801,6 +803,12 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		return;
 	}
 	const FVector2D WorldPosition(GetActorLocation().X, GetActorLocation().Y);
+	if (FactoryServiceGoal.IsSet() && !bCarryingLoad && (bDockingModeActive || FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 650.f))
+	{
+		bDockingModeActive = true;
+		UpdateDockingRoute(Dt);
+		return;
+	}
 	const FVector2D Pose = bUsingFactoryOdometry
 		? NavRotate(WorldPosition - FactoryMapOriginInWorld, -FactoryMapToWorldYaw)
 		: BodyPose(S, NavigationSensor);
@@ -911,7 +919,7 @@ FollowNavigationRoute:
         if (I>1 && FVector2D::DotProduct((NavigationRoute[I]-NavigationRoute[I-1]).GetSafeNormal(),
             (NavigationRoute[I-1]-NavigationRoute[I-2]).GetSafeNormal())<.95) break;
         LookAhead=NavigationRoute[I];
-        if (FVector2D::Distance(Pose,LookAhead)>=150.f) break;
+        if (FVector2D::Distance(Pose,LookAhead)>=(FactoryServiceGoal.IsSet() ? 400.f : 150.f)) break;
     }
     const float HeadingNow = GetNavigationHeading(*S);
     if (FactoryServiceGoal.IsSet() && FVector2D::Distance(Pose, NavigationGoal) < 200.f) LookAhead = NavigationGoal;
@@ -973,15 +981,22 @@ FollowNavigationRoute:
 		if (!Nearby.IsInsideOrOn(Point)) continue;
 		Obstacles.Add({Point, FMath::Clamp(ClearanceFromParts(Point), 0.0, 15.0)});
 	}
+	const float DockRemainingCm = FactoryServiceGoal.IsSet() ? FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) : BIG_NUMBER;
+	const float ChargeCruise = FactoryServiceGoal.IsSet() && TransportCoordinator && !bBridgingScan && S->GetConfidence() >= .65f ?
+		FMath::Clamp(TransportCoordinator->ChargingReturnCruiseCmPerSec, 30.f, Motion.ForwardSpeedCmPerSec) : 0.f;
 	float Best=-BIG_NUMBER, BestSpeed=0.f, BestRate=0.f;
 	for (const int32 HorizonSteps : {25, 8})
 	{
-		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f})
+		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f})
 		for (float Steering : {-1.f, -.5f, 0.f, .5f, 1.f})
 		{
 			if (Speed == 0.f) continue;
-			if (FactoryServiceGoal.IsSet() && Target.Size() < 200.f && FMath::Abs(Speed) > 15.f) continue;
-			if (FactoryServiceGoal.IsSet() && Target.Size() < 30.f && FMath::Abs(Speed) > 4.f) continue;
+			if (FactoryServiceGoal.IsSet())
+			{
+				const float DockSpeedLimit = DockRemainingCm < 8.f ? 2.f : DockRemainingCm < 30.f ? 8.f : DockRemainingCm < 100.f ? 30.f : DockRemainingCm < 200.f ? 60.f : FMath::Max(60.f, ChargeCruise);
+				if (FMath::Abs(Speed) > DockSpeedLimit) continue;
+				if (DockRemainingCm > 100.f && Speed > 0.f && Speed < 8.f) continue;
+			}
 			const float Wheelbase = FMath::Max(1.f, Dimensions.WheelbaseCm);
 			const float MaxAngle = FMath::Atan(Wheelbase / FMath::Max(1.f, Motion.AutoFrontTurningRadiusCm));
 			const float Rate = FMath::RadiansToDegrees(Speed / Wheelbase * FMath::Tan(Steering * MaxAngle));

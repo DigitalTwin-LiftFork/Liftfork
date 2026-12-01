@@ -1,6 +1,7 @@
 """Local warehouse transport coordinator. Standard library only."""
 import argparse
 import json
+import math
 import sqlite3
 import time
 import uuid
@@ -31,6 +32,7 @@ class Coordinator:
         self.seen = 0.0
         self.session = None
         self.charging_command = None
+        self.battery_test_command = None
         self.lock = RLock()
 
     def rows(self):
@@ -46,7 +48,7 @@ class Coordinator:
             for slot in slots:
                 job = next((j for j in jobs if j["destination"] == slot["id"] and j["status"] not in TERMINAL), None)
                 slot["reserved_by"] = job["id"] if job else None
-            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs}
+            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None}
 
     def create(self, data):
         with self.lock:
@@ -92,6 +94,25 @@ class Coordinator:
             self.charging_command = {"id": uuid.uuid4().hex, "action": action}
             return {"ok": True, "id": self.charging_command["id"]}
 
+    def battery_test(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("Factory 연결을 먼저 확인하세요")
+            percent = data.get("percent")
+            if isinstance(percent, bool) or not isinstance(percent, (float, int)) or not math.isfinite(percent) or not 0 <= percent <= 100:
+                raise ValueError("테스트 잔량은 0~100 사이 숫자로 입력하세요")
+            battery = self.snapshot.get("battery", {})
+            if "percent" not in battery:
+                raise ValueError("배터리 상태를 먼저 연결하세요")
+            if battery.get("state") in {"connecting", "charging", "disconnecting"} or battery.get("contacts_connected"):
+                raise ValueError("충전을 취소하고 접점이 해제된 뒤 테스트하세요")
+            if percent > battery["percent"] + .05:
+                raise ValueError("현재 잔량보다 낮은 값을 입력하세요")
+            if self.battery_test_command:
+                raise ValueError("이전 잔량 변경이 반영되는 중입니다")
+            self.battery_test_command = {"id": uuid.uuid4().hex, "percent": float(percent)}
+            return {"ok": True, "id": self.battery_test_command["id"]}
+
     def sync(self, data):
         with self.lock:
             session = str(data.get("session", ""))
@@ -105,9 +126,12 @@ class Coordinator:
                                 (time.time(), session))
             if self.session and session != self.session:
                 self.charging_command = None
+                self.battery_test_command = None
             self.session = session
             if self.charging_command and data.get("charge_ack") == self.charging_command["id"]:
                 self.charging_command = None
+            if self.battery_test_command and data.get("battery_test_ack") == self.battery_test_command["id"]:
+                self.battery_test_command = None
             self.snapshot = data
             self.seen = time.time()
             report = data.get("report")
@@ -127,7 +151,7 @@ class Coordinator:
                                       "('assigned','moving','unloading','withdrawing') LIMIT 1", (session,)).fetchone()
             battery = data.get("battery", {})
             battery_available = battery.get("percent", 100) > battery.get("low_threshold", 20) and battery.get("state") not in {"waiting", "returning", "connecting", "charging", "disconnecting"}
-            if current is None and data.get("ready") and battery_available and not report and not self.charging_command:
+            if current is None and data.get("ready") and battery_available and not report and not self.charging_command and not self.battery_test_command:
                 for row in self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created"):
                     if row["pallet"] != data.get("loaded"):
                         continue
@@ -138,7 +162,7 @@ class Coordinator:
                         current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
                         break
             self.db.commit()
-            return {"job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command}
+            return {"job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -154,6 +178,8 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == "/":
             self.reply(200, Path(__file__).with_name("index.html").read_bytes(), "text/html; charset=utf-8")
+        elif self.path == "/api/health":
+            self.reply(200, {"service": "LiftforkTransport", "project_root": str(Path(__file__).resolve().parents[2])})
         elif self.path == "/api/state":
             self.reply(200, self.server.coordinator.state())
         else:
@@ -169,6 +195,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ValueError("invalid body")
             if self.path == "/api/sync":
                 result = self.server.coordinator.sync(data)
+            elif self.path == "/api/battery-test":
+                result = self.server.coordinator.battery_test(data)
             elif self.path == "/api/charging":
                 result = self.server.coordinator.charging(data)
             elif self.path == "/api/jobs":

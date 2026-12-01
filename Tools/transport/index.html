@@ -7,6 +7,8 @@ body{margin:0;background:#f3f6f7;color:#172b39;font:16px "Malgun Gothic",sans-se
 <h1>공장 운반 작업</h1><p id="connection">연결 확인 중</p><p id="loadStatus" role="status"></p>
 <p class="muted">입고 구역에서 팔레트를 수동으로 집으세요. 등록한 팔레트가 운반 높이에 도달하면 해당 작업을 배정합니다.</p>
 <section><h2>배터리 / 자동 충전</h2><p id="batteryStatus">Factory 배터리 상태 대기</p><progress id="batteryLevel" max="100" value="0"></progress>
+<div><strong>잔량 감소 테스트</strong> <button type="button" id="batteryMinus10">-10%</button> <button type="button" id="batteryMinus1">-1%</button> <button type="button" id="batteryLow">19% 자동 복귀 테스트</button>
+<label>지정 잔량 <input id="batteryTarget" type="number" min="0" max="100" step="0.1" value="19" style="width:75px;padding:8px">%</label><button type="button" id="batteryApply">낮추기</button><p id="batteryTestStatus" role="status"></p></div>
 <button type="button" id="chargeGo">충전소 이동</button> <button type="button" id="chargeCancel">충전 요청 취소</button>
 <p class="muted">접점식 자동 충전 · 20% 이하 복귀 · 방향/위치 정렬 → 접점 및 BMS 승인 → 충전 → 전류 차단·접점 해제 · 기본 실제 시간 1x (전기/BMS 모델은 시뮬레이션)</p></section>
 <form id="form"><label>팔레트 <select id="pallet" required></select></label><label>목적지 선반 (A~C 원자재 / D~F 완제품) <select id="destination" required></select></label><button id="submit">운반 등록</button></form>
@@ -36,7 +38,7 @@ function jobReason(j){
  if(!s.ready)return "운반 준비 대기: 포크 높이 15~60cm로 조절하고 기존 자동 동작을 완료하세요";
  return "운반 배정을 기다립니다";
 }
-function renderBattery(){const b=state.snapshot?.battery;$("chargeGo").disabled=$("chargeCancel").disabled=!state.online||!b;$("batteryLevel").value=b?.percent||0;$("batteryStatus").textContent=b?b.percent.toFixed(1)+"% · "+b.message+" · "+(b.power_kw||0).toFixed(1)+"kW / "+(b.current_a||0).toFixed(0)+"A · 시간 "+b.time_scale+"x":"Factory 배터리 상태 대기"}
+function renderBattery(){const b=state.snapshot?.battery;const locked=!state.online||!b||!b.test_adjustment_allowed||state.battery_test_pending;for(const id of ["batteryMinus10","batteryMinus1","batteryLow","batteryApply"])$(id).disabled=locked;$("batteryTestStatus").textContent=state.battery_test_pending?"잔량 감소 명령 전달 중":b?.test_message||"테스트용: 잔량을 낮추면 실제 충전 모델의 자동 복귀 조건을 확인합니다.";$("chargeGo").disabled=$("chargeCancel").disabled=!state.online||!b;$("batteryLevel").value=b?.percent||0;$("batteryStatus").textContent=b?b.percent.toFixed(1)+"% · "+b.message+" · "+(b.power_kw||0).toFixed(1)+"kW / "+(b.current_a||0).toFixed(0)+"A · 시간 "+b.time_scale+"x"+(b.state==="returning"?" · 복귀 속도 "+((b.travel_speed_cm_s||0)/100).toFixed(2)+"m/s":""):"Factory 배터리 상태 대기"}
 function cell(row,text){const td=document.createElement("td");td.textContent=text??"";row.append(td);return td}
 function options(el,values){const old=el.value;el.replaceChildren(...values.map(([value,label])=>new Option(label,value)));if(values.some(v=>v[0]===old))el.value=old}
 async function post(url,data){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const d=await r.json();if(!r.ok)throw Error(d.error);return d}
@@ -50,5 +52,10 @@ $("inventory").replaceChildren();for(const p of state.snapshot?.pallets||[]){con
 }catch(e){$("connection").textContent="서버 연결 끊김";$("submit").disabled=true}}
 $("form").onsubmit=async e=>{e.preventDefault();try{await post("/api/jobs",{pallet:$("pallet").value,destination:$("destination").value});$("message").textContent="운반 작업을 등록했습니다";await refresh()}catch(e){$("message").textContent=e.message}};
 for(const [id,action] of [["chargeGo","request"],["chargeCancel","cancel"]])$(id).onclick=async()=>{try{await post("/api/charging",{action});$("message").textContent=action==="request"?"충전소 이동을 요청했습니다":"충전 취소를 요청했습니다";await refresh()}catch(e){$("message").textContent=e.message}};
+async function lowerBattery(target){try{await post("/api/battery-test",{percent:target});$("message").textContent="잔량 감소를 요청했습니다. 20% 이하면 자동 충전 복귀를 준비합니다.";await refresh()}catch(e){$("message").textContent=e.message}}
+$("batteryMinus10").onclick=()=>lowerBattery(Math.max(0,state.snapshot.battery.percent-10));
+$("batteryMinus1").onclick=()=>lowerBattery(Math.max(0,state.snapshot.battery.percent-1));
+$("batteryLow").onclick=()=>lowerBattery(Math.min(19,state.snapshot.battery.percent));
+$("batteryApply").onclick=()=>lowerBattery($("batteryTarget").valueAsNumber);
 $("zone").onchange=renderSlots;refresh();setInterval(refresh,1500);
 </script></html>

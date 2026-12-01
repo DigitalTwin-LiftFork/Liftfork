@@ -44,6 +44,36 @@ void UForkliftTransportComponent::TickComponent(float Dt, ELevelTick Type, FActo
 	UpdateBattery(Dt);
 }
 
+FBox2D UForkliftTransportComponent::BatteryPanelRect(float ViewWidth)
+{
+	const float Width = FMath::Min(220.f, ViewWidth * .32f);
+	const float X = FMath::Max(12.f, (ViewWidth - Width) * .5f);
+	return FBox2D(FVector2D(X,12.f), FVector2D(X + Width,56.f));
+}
+
+bool UForkliftTransportComponent::LowerBatteryForTest(float RequestedPercent)
+{
+	if (!FMath::IsFinite(RequestedPercent) || RequestedPercent < 0.f || RequestedPercent > 100.f || RequestedPercent > BatteryPercent + .05f)
+	{
+		BatteryTestMessage = TEXT("잔량 테스트 거부: 현재보다 낮은 0~100% 값을 입력하세요");
+		return false;
+	}
+	if (IsChargingMotionLocked())
+	{
+		BatteryTestMessage = TEXT("잔량 테스트 잠김: 충전을 취소하고 접점 해제를 기다리세요");
+		return false;
+	}
+	BatteryPercent = FMath::Min(BatteryPercent, RequestedPercent);
+	// A fresh operator test explicitly re-arms automatic return after a prior cancel.
+	bAutoChargeSuppressed = false;
+	bDockChargeInhibited = false;
+	if (ChargeState == TEXT("failed")) ChargeState = TEXT("idle");
+	BatteryTestMessage = FString::Printf(TEXT("테스트 잔량 %.1f%% 적용 · %.0f%% 이하 자동 충전 복귀"), BatteryPercent, LowBatteryPercent);
+	ChargeMessage = BatteryTestMessage;
+	UE_LOG(LogTemp, Log, TEXT("Battery test applied: %.2f%%, auto-return threshold %.1f%%"), BatteryPercent, LowBatteryPercent);
+	return true;
+}
+
 bool UForkliftTransportComponent::IsChargingMotionLocked() const
 {
 	return bContactsEngaged || ChargeState == TEXT("connecting") || ChargeState == TEXT("disconnecting");
@@ -93,12 +123,60 @@ void UForkliftTransportComponent::RequestCharging(bool bCancel)
 	ChargeMessage = TEXT("접점 충전 요청: 도킹 및 승인 조건 확인 중");
 }
 
+void UForkliftTransportComponent::UpdateChargingStations()
+{
+    AAutomatedForklift* Truck = Forklift.Get();
+    if (!Truck) return;
+    FVector Centre = ChargingDock;
+    for (const FFactoryArea& Area : FactoryAreas)
+        if (Area.Id == TEXT("CHARGING")) Centre = FVector(Area.Bounds.GetCenter().X, Area.Bounds.GetCenter().Y + 100.f, Truck->GetActorLocation().Z);
+    bool Occupied[3] = {false, false, false};
+    bool Busy[3] = {false, false, false};
+    for (TActorIterator<AAutomatedForklift> It(GetWorld()); It; ++It)
+    {
+        auto* Other = It->FindComponentByClass<UForkliftTransportComponent>();
+        if (!Other) continue;
+        const bool Reserved = Other->ChargeState == TEXT("returning") || Other->IsChargingMotionLocked();
+        if (Other != this && Reserved && Other->ChargingBay >= 0 && Other->ChargingBay < 3) Occupied[Other->ChargingBay] = true;
+        if (Other->IsChargingMotionLocked() && Other->ChargingBay >= 0 && Other->ChargingBay < 3) Busy[Other->ChargingBay] = true;
+        if (Other != this)
+            for (int32 Bay=0; Bay<3; ++Bay)
+                if (FVector::Dist2D(It->GetActorLocation(), Centre + FVector((Bay-1)*500.f,0,0)) < 220.f) Occupied[Bay] = true;
+    }
+    if (ChargeState != TEXT("returning") && !IsChargingMotionLocked())
+    {
+        float Best = TNumericLimits<float>::Max(); int32 Selected = INDEX_NONE;
+        for (int32 Bay : {1, 0, 2})
+        {
+            if (Occupied[Bay]) continue;
+            const float Distance = FVector::Dist2D(Truck->GetActorLocation(), Centre + FVector((Bay-1)*500.f,0,0));
+            if (Distance < Best) { Best=Distance; Selected=Bay; }
+        }
+        bChargingBayAvailable = Selected != INDEX_NONE;
+        if (bChargingBayAvailable) ChargingBay = Selected;
+    }
+    ChargingDock = Centre + FVector((ChargingBay-1)*500.f,0,0);
+    int32 Rails[3] = {0,0,0};
+    for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+    {
+        const FString Label = It->GetActorNameOrLabel();
+        if (!Label.StartsWith(TEXT("FactoryZone_CHARGING"))) continue;
+        const int32 Bay = Label.Contains(TEXT("SIDE0")) ? 0 : Label.Contains(TEXT("SIDE2")) ? 2 : 1;
+        if (Label.Contains(TEXT("ContactRail"))) ++Rails[Bay];
+        if (Label.Contains(TEXT("DockPad")) || Label.Contains(TEXT("StatusLight")))
+            It->GetStaticMeshComponent()->SetMaterial(0, LoadObject<UMaterialInterface>(nullptr, Busy[Bay]
+                ? TEXT("/Game/DigitalTwin/FactoryAssets/M_ChargingBusy.M_ChargingBusy")
+                : TEXT("/Game/DigitalTwin/FactoryAssets/M_Walkway.M_Walkway")));
+    }
+    bStationContactsAvailable = Rails[ChargingBay] == 2;
+}
+
 void UForkliftTransportComponent::UpdateBattery(float Dt)
 {
 	AAutomatedForklift* Truck = Forklift.Get();
 	if (!Truck || !bAreasBuilt) return;
-	for (const FFactoryArea& Area : FactoryAreas)
-		if (Area.Id == TEXT("CHARGING")) ChargingDock = FVector(Area.Bounds.GetCenter().X, Area.Bounds.GetCenter().Y + 100.f, Truck->GetActorLocation().Z);
+	UpdateChargingStations();
+
 	const FVector Offset = Truck->GetActorLocation() - ChargingDock;
 	const float Distance = FVector::Dist2D(ChargingDock, Truck->GetActorLocation());
 	const float HeadingError = FMath::Abs(FMath::FindDeltaAngleDegrees(Truck->GetActorRotation().Yaw, -90.f));
@@ -112,7 +190,7 @@ void UForkliftTransportComponent::UpdateBattery(float Dt)
 			Local.Z = -Truck->BodyCollision->GetScaledBoxExtent().Z + 5.f - (bContactsEngaged ? FMath::Clamp(RequiredContactExtensionCm, 0.f, 12.f) : 0.f);
 			Shoe->SetRelativeLocation(Local);
 		}
-	const bool bAligned = bStationContactsAvailable && bHeightAligned && FMath::Abs(Offset.X) <= ContactLateralToleranceCm && FMath::Abs(Offset.Y) <= ContactLongitudinalToleranceCm && HeadingError <= ContactYawToleranceDeg;
+	const bool bAligned = bChargingBayAvailable && bStationContactsAvailable && bHeightAligned && FMath::Abs(Offset.X) <= ContactLateralToleranceCm && FMath::Abs(Offset.Y) <= ContactLongitudinalToleranceCm && HeadingError <= ContactYawToleranceDeg;
 	const bool bStopped = FMath::Abs(Truck->CurrentForwardSpeedCmPerSec) < .5f && FMath::Abs(Truck->DriveInput) < .01f && FMath::Abs(Truck->AutoDriveInput) < .01f;
 	const bool bSafe = Truck->SupportedLoadActors.IsEmpty() && Truck->LiftCm <= 30.f && Truck->ReachCm <= 5.f &&
 		!Truck->IsNavigationActive() && !Truck->IsAutoPickupMotionActive() && Truck->PendingWorkStation == INDEX_NONE &&
@@ -156,6 +234,7 @@ void UForkliftTransportComponent::UpdateBattery(float Dt)
 		RequestCharging(false);
 	if (!bChargeRequested && BatteryPercent <= LowBatteryPercent && !bAutoChargeSuppressed) RequestCharging(false);
 	if (!bChargeRequested) return;
+    if (!bChargingBayAvailable) { ChargeState = TEXT("waiting"); ChargeMessage = TEXT("충전 대기: 사용 가능한 충전 자리 없음"); return; }
 	if (ChargeState == TEXT("returning"))
 	{
 		if (Truck->IsNavigationActive())
@@ -290,7 +369,7 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 	int32 StationRails = 0;
 	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
 		if (It->GetActorNameOrLabel().StartsWith(TEXT("FactoryZone_CHARGING_ContactRail"))) ++StationRails;
-	bStationContactsAvailable = StationRails == 2;
+	bStationContactsAvailable = StationRails == 2; // Centre pair; side pairs checked per bay.
 	if (!bVehicleContactsCreated)
 	{
 		for (float Side : {-1.f, 1.f})
@@ -427,9 +506,22 @@ void UForkliftTransportComponent::Sync()
 		Truck->RackDropPhase == AAutomatedForklift::ERackDropPhase::Idle;
 	Payload->SetBoolField(TEXT("ready"), bReady);
 	Payload->SetStringField(TEXT("charge_ack"), LastChargeCommand);
+	Payload->SetStringField(TEXT("battery_test_ack"), LastBatteryTestCommand);
 	TSharedRef<FJsonObject> Battery = MakeShared<FJsonObject>();
 	Battery->SetNumberField(TEXT("percent"), BatteryPercent);
+	Battery->SetNumberField(TEXT("travel_speed_cm_s"), FMath::Abs(Truck->CurrentForwardSpeedCmPerSec));
+	Battery->SetNumberField(TEXT("world_x_cm"), Truck->GetActorLocation().X);
+	Battery->SetNumberField(TEXT("world_y_cm"), Truck->GetActorLocation().Y);
+	Battery->SetNumberField(TEXT("world_yaw_deg"), Truck->GetActorRotation().Yaw);
+	Battery->SetBoolField(TEXT("docking_active"), Truck->bDockingModeActive);
+	Battery->SetNumberField(TEXT("docking_route_index"), Truck->DockingRouteIndex);
+	Battery->SetNumberField(TEXT("docking_route_count"), Truck->DockingRoute.Num());
+	Battery->SetBoolField(TEXT("test_adjustment_allowed"), !IsChargingMotionLocked());
+	Battery->SetStringField(TEXT("test_message"), BatteryTestMessage);
 	Battery->SetNumberField(TEXT("distance_to_dock_cm"), FVector::Dist2D(ChargingDock, Truck->GetActorLocation()));
+	Battery->SetNumberField(TEXT("dock_lateral_error_cm"), FMath::Abs(Truck->GetActorLocation().X - ChargingDock.X));
+	Battery->SetNumberField(TEXT("dock_longitudinal_error_cm"), FMath::Abs(Truck->GetActorLocation().Y - ChargingDock.Y));
+	Battery->SetNumberField(TEXT("dock_heading_error_deg"), FMath::Abs(FMath::FindDeltaAngleDegrees(Truck->GetActorRotation().Yaw, -90.f)));
 	Battery->SetNumberField(TEXT("low_threshold"), LowBatteryPercent);
 	Battery->SetNumberField(TEXT("target"), ChargeTargetPercent);
 	Battery->SetNumberField(TEXT("time_scale"), BatteryTimeScale);
@@ -437,6 +529,7 @@ void UForkliftTransportComponent::Sync()
 	Battery->SetNumberField(TEXT("current_a"), DeliveredChargePowerKW * 1000.f / 48.f);
 	Battery->SetBoolField(TEXT("contacts_connected"), bContactsEngaged);
 	Battery->SetBoolField(TEXT("contactor_closed"), bChargeContactorClosed);
+	Battery->SetNumberField(TEXT("charging_bay"), ChargingBay + 1);
 	Battery->SetBoolField(TEXT("charger_powered"), bChargerPowered);
     Battery->SetBoolField(TEXT("station_contacts_available"), bStationContactsAvailable);
 	Battery->SetBoolField(TEXT("bms_allowed"), bBmsChargeAllowed);
@@ -557,6 +650,17 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	AAutomatedForklift* Truck = Forklift.Get();
 	if (!Truck || !Response.IsValid()) return;
 	ConnectionStatus = TEXT("운반 서버 연결됨 · ") + ServerUrl;
+	const TSharedPtr<FJsonObject>* BatteryTest = nullptr;
+	if (Response->TryGetObjectField(TEXT("battery_test_command"), BatteryTest) && BatteryTest && BatteryTest->IsValid())
+	{
+		FString Id;
+		double Percent = 0;
+		if ((*BatteryTest)->TryGetStringField(TEXT("id"), Id) && Id != LastBatteryTestCommand && (*BatteryTest)->TryGetNumberField(TEXT("percent"), Percent))
+		{
+			LastBatteryTestCommand = Id;
+			LowerBatteryForTest(static_cast<float>(Percent));
+		}
+	}
 	const TSharedPtr<FJsonObject>* ChargingCommand = nullptr;
 	if (Response->TryGetObjectField(TEXT("charging_command"), ChargingCommand) && ChargingCommand && ChargingCommand->IsValid())
 	{

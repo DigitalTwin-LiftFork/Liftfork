@@ -24,6 +24,17 @@ materials = {name: unreal.load_asset('/Game/DigitalTwin/FactoryAssets/M_'+name)
              for name in ['Yellow', 'Walkway', 'Steel', 'SafetyOrange']}
 counts = {'signs': 0, 'meshes': 0, 'removed_empty_shelf_pallets': 0}
 
+red_path='/Game/DigitalTwin/FactoryAssets/M_ChargingBusy'
+if not unreal.EditorAssetLibrary.does_asset_exist(red_path):
+    red=unreal.AssetToolsHelpers.get_asset_tools().create_asset('M_ChargingBusy','/Game/DigitalTwin/FactoryAssets',unreal.Material,unreal.MaterialFactoryNew())
+    expr=unreal.MaterialEditingLibrary.create_material_expression(red,unreal.MaterialExpressionConstant3Vector)
+    expr.set_editor_property('constant',unreal.LinearColor(1,.01,.01,1))
+    unreal.MaterialEditingLibrary.connect_material_property(expr,'',unreal.MaterialProperty.MP_BASE_COLOR)
+    unreal.MaterialEditingLibrary.connect_material_property(expr,'',unreal.MaterialProperty.MP_EMISSIVE_COLOR)
+    unreal.MaterialEditingLibrary.recompile_material(red)
+    unreal.EditorAssetLibrary.save_loaded_asset(red)
+
+
 
 def setup(actor, label):
     actor.set_actor_label('FactoryZone_'+label)
@@ -69,10 +80,10 @@ for index,(name,xoffset,color) in enumerate(zones):
             y+(-700 if edge==0 else 700 if edge==1 else 0),floor+1,
             1400 if across else 8,8 if across else 1400,2,
             'Walkway' if index==4 else 'Yellow')
-    bay_count=1 if index==4 else 2
+    bay_count=3 if index==4 else 2
     for bay in range(bay_count):
-        bx=x+(0 if bay_count==1 else -300 if bay==0 else 300)
-        halfwidth=180 if bay_count==1 else 90
+        bx=x+((bay-1)*500 if index==4 else -300 if bay==0 else 300)
+        halfwidth=180 if index==4 else 90
         for side in [-1,1]:
             box(name+'_BayEdge',bx+side*halfwidth,y+100,floor+2,5,400,2)
             box(name+'_BayEdge',bx,y+100+side*200,floor+2,halfwidth*2,5,2)
@@ -80,17 +91,20 @@ for index,(name,xoffset,color) in enumerate(zones):
     if index in [1,2]:
         box(name+'_Workbench',x,y-500,floor+55,350,100,110,'Steel',True)
     if index==4:
-        box(name+'_Charger',x,y-500,floor+65,100,60,130,'Steel',True)
-        box(name+'_ChargerPanel',x,y-467,floor+90,70,4,45,'Walkway')
-        box(name+'_StatusLight',x,y-500,floor+140,22,22,15,'Walkway')
-        box(name+'_DockPad',x,y+100,floor+1.2,340,380,1,'Walkway')
-        # Conductive ground contacts; the painted rectangle itself supplies no power.
-        for side in [-1,1]:
-            box(name+'_ContactRail',x+side*30,y+100,floor+4,12,80,4,'SafetyOrange')
-        box(name+'_DockArrow',x,y+240,floor+2,8,100,2,'Yellow')
-        box(name+'_CableConduit',x,y-190,floor+2,8,580,2,'Steel')
-        for side in [-1,1]:
-            box(name+'_GuardPost',x+side*230,y-500,floor+45,20,20,90,'Yellow',True)
+        for station in range(3):
+            x=origin.x+xoffset+(station-1)*500
+            name='CHARGING' if station==1 else 'CHARGING_SIDE'+str(station)
+            box(name+'_Charger',x,y-500,floor+65,100,60,130,'Steel',True)
+            box(name+'_ChargerPanel',x,y-467,floor+90,70,4,45,'Walkway')
+            box(name+'_StatusLight',x,y-500,floor+140,22,22,15,'Walkway')
+            box(name+'_DockPad',x,y+100,floor+1.2,340,380,1,'Walkway')
+            # Conductive ground contacts; the painted rectangle itself supplies no power.
+            for side in [-1,1]:
+                box(name+'_ContactRail',x+side*30,y+100,floor+4,12,80,4,'SafetyOrange')
+            box(name+'_DockArrow',x,y+240,floor+2,8,100,2,'Yellow')
+            box(name+'_CableConduit',x,y-190,floor+2,8,580,2,'Steel')
+            for side in [-1,1]:
+                box(name+'_GuardPost',x+side*230,y-500,floor+45,20,20,90,'Yellow',True)
 
 for rows,text,color in [('012','RAW MATERIALS / A-C',(0,255,255,255)),('345','FINISHED GOODS / D-F',(255,255,0,255))]:
     bounds=[]
@@ -152,7 +166,7 @@ for actor in editor.get_all_level_actors():
         editor.destroy_actor(actor)
 remaining=[a for a in editor.get_all_level_actors() if a.get_class().get_name()=='Pallet']
 assert sum(bool(a.get_editor_property('has_cargo')) for a in remaining)==shelf_loaded_before
-assert counts['signs']==16
+assert counts['signs']==18
 for actor in editor.get_all_level_actors():
     if actor.get_class().get_name()=='AutomatedForklift':
         actor.get_editor_property('transport_coordinator').set_editor_property('battery_time_scale',1.0)
