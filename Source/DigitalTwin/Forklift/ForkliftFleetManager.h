@@ -69,6 +69,8 @@ private:
 	EStagingPhase StagingPhase = EStagingPhase::Idle;
 	float StagingPhaseStartSeconds = 0.f;
 	float StagingPreparationStartSeconds = 0.f;
+	float NextStagingRouteAttemptSeconds = 0.f;
+	float NextStagingStatusSeconds = 0.f;
 	int32 StagingCompletedCount = 0;
 	bool bStagingRouteIssued = false;
 	bool bStagingArrived = false;

@@ -184,17 +184,31 @@ void AForkliftFleetManager::MarkStagingArea(const FBox2D& Bounds)
 bool AForkliftFleetManager::PrepareStagingOperation(AAutomatedForklift* LeadForklift)
 {
 	if (!GetWorld() || PatrolForklifts.Num() != PatrolFleetSize) return false;
-	TArray<APallet*> Sources;
+	TArray<APallet*> FloorPallets;
 	for (TActorIterator<APallet> It(GetWorld()); It; ++It)
 	{
 		APallet* Pallet = *It;
-		const FString Label = Pallet->GetActorNameOrLabel();
-		if (Label.StartsWith(TEXT("Factory_TransportPallet_")) &&
-			(Label.EndsWith(TEXT("_01")) || Label.EndsWith(TEXT("_02")) || Label.EndsWith(TEXT("_03"))) &&
-			Pallet->GetActorLocation().Z < 40.f) Sources.Add(Pallet);
+		if (Pallet->GetActorLocation().Z < 40.f) FloorPallets.Add(Pallet);
 	}
-	Sources.Sort([](const APallet& A, const APallet& B) { return A.GetActorLocation().X < B.GetActorLocation().X; });
+	FloorPallets.Sort([](const APallet& A, const APallet& B) { return A.GetActorLocation().X < B.GetActorLocation().X; });
+	TArray<APallet*> Sources;
+	for (int32 A = 0; A < FloorPallets.Num() && Sources.IsEmpty(); ++A)
+		for (int32 B = A + 1; B < FloorPallets.Num() && Sources.IsEmpty(); ++B)
+			for (int32 C = B + 1; C < FloorPallets.Num(); ++C)
+			{
+				const FVector First = FloorPallets[A]->GetActorLocation();
+				const FVector Second = FloorPallets[B]->GetActorLocation();
+				const FVector Third = FloorPallets[C]->GetActorLocation();
+				if (FMath::Abs(Second.Y - First.Y) > 80.f || FMath::Abs(Third.Y - First.Y) > 80.f ||
+					Second.X - First.X < 250.f || Second.X - First.X > 650.f ||
+					Third.X - Second.X < 250.f || Third.X - Second.X > 650.f) continue;
+				Sources = {FloorPallets[A], FloorPallets[B], FloorPallets[C]};
+				break;
+			}
 	if (Sources.Num() < PatrolFleetSize) return false;
+	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Found staging row: %s, %s, %s"),
+		*Sources[0]->GetActorLocation().ToCompactString(), *Sources[1]->GetActorLocation().ToCompactString(),
+		*Sources[2]->GetActorLocation().ToCompactString());
 	TArray<int32> Zones = {0, 1, 2, 3, 4, 5};
 	for (int32 I = Zones.Num() - 1; I > 0; --I) Zones.Swap(I, FMath::RandRange(0, I));
 	TArray<FStagingOrder> Planned;
@@ -259,6 +273,7 @@ void AForkliftFleetManager::StartNextStagingWorker()
 	Worker->StopNavigation();
 	StagingPhase = EStagingPhase::ToOuterApproach;
 	StagingPhaseStartSeconds = GetWorld()->GetTimeSeconds();
+	NextStagingRouteAttemptSeconds = NextStagingStatusSeconds = 0.f;
 	bStagingRouteIssued = bStagingArrived = false;
 	const FStagingOrder& Order = StagingOrders[StagingWorkerIndex];
 	Worker->SetFleetOperationMessage(FString::Printf(TEXT("공급 구역 %d번 팔레트 → %c-%02d 배송"), StagingWorkerIndex + 1, TCHAR('A' + Order.Zone), Order.Slot + 1));
@@ -289,7 +304,17 @@ void AForkliftFleetManager::UpdateStagingOperation()
 		const FVector Goal(Pallet->GetActorLocation().X - Offset, Pallet->GetActorLocation().Y, Worker->GetActorLocation().Z);
 		if (!bStagingRouteIssued)
 		{
+			if (Now < NextStagingRouteAttemptSeconds) return;
+			NextStagingRouteAttemptSeconds = Now + 2.f;
 			bStagingRouteIssued = Worker->GoToFleetPickupPoint(Goal);
+			if (!bStagingRouteIssued && Now >= NextStagingStatusSeconds)
+			{
+				NextStagingStatusSeconds = Now + 5.f;
+				const FString Reason = Worker->GetNavigationStatus();
+				if (AAutomatedForklift* Lead = StagingLeadForklift.Get())
+					Lead->SetFleetOperationMessage(FString::Printf(TEXT("%d호차 공급 구역 이동 대기: %s"), StagingWorkerIndex + 1, *Reason));
+				UE_LOG(LogTemp, Warning, TEXT("[FORKLIFT_FLEET] Worker %d waiting for staging route: %s"), StagingWorkerIndex + 1, *Reason);
+			}
 			return;
 		}
 		if (Worker->IsNavigationActive()) return;
@@ -303,6 +328,7 @@ void AForkliftFleetManager::UpdateStagingOperation()
 		{
 			StagingPhase = EStagingPhase::ToPickupApproach;
 			bStagingRouteIssued = false;
+			NextStagingRouteAttemptSeconds = 0.f;
 			StagingPhaseStartSeconds = Now;
 		}
 		else
@@ -699,6 +725,7 @@ void AForkliftFleetManager::Tick(float DeltaSeconds)
 			bStagingPreparationPending = false;
 			bFleetMoving = bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty();
 			if (IsValid(Lead)) Lead->SetFleetOperationMessage(TEXT("공급 구역 팔레트 3장 또는 빈 선반 3곳을 찾지 못했습니다"));
+			UE_LOG(LogTemp, Warning, TEXT("[FORKLIFT_FLEET] Staging preparation timed out: no aligned floor pallets or three free rack slots."));
 		}
 	}
 	if (bStagingOperationActive) UpdateStagingOperation();

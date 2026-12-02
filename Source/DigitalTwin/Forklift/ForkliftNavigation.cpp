@@ -478,8 +478,16 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 bool AAutomatedForklift::GoToFleetPickupPoint(const FVector& WorldPoint)
 {
 	const UForkliftSlamComponent* Slam = FindComponentByClass<UForkliftSlamComponent>();
-	if (!Slam || !NavigationSensor || !NavigationSensor->bScanEnabled ||
-		!Slam->IsTrackingFresh(GetWorld()->GetTimeSeconds())) return false;
+	if (!Slam || !NavigationSensor || !NavigationSensor->bScanEnabled)
+	{
+		NavigationStatus = TEXT("공급 구역 이동 대기: LiDAR 센서 확인 필요");
+		return false;
+	}
+	if (!Slam->IsTrackingFresh(GetWorld()->GetTimeSeconds()))
+	{
+		NavigationStatus = TEXT("공급 구역 이동 대기: SLAM 위치 추적 중");
+		return false;
+	}
 	const FVector2D Start = BodyPose(Slam, NavigationSensor);
 	ResolveWorkStations(*Slam, Start);
 	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - Slam->GetPredictedYaw();
@@ -489,6 +497,7 @@ bool AAutomatedForklift::GoToFleetPickupPoint(const FVector& WorldPoint)
 	SetNavigationGoalInMap(Start + NavRotate(WorldDelta, -MapToWorldYaw));
 	if (HasNavigationGoal()) return true;
 	bFleetPickupGoal = false;
+	NavigationStatus = TEXT("공급 구역 이동 대기: 접근 경로 확인 실패");
 	return false;
 }
 
