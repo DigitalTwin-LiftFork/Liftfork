@@ -52,6 +52,18 @@ private:
     void ApplyInbound(const TSharedPtr<FJsonObject>& Command);
     FString LastInboundCommand, InboundStatus, InboundMessage;
     FString JobDestination;
+    struct FAutoTransportJob
+    {
+        FString Id, Pallet, Source, Destination, Status = TEXT("assigned"), Message;
+        TWeakObjectPtr<AAutomatedForklift> Vehicle;
+        TWeakObjectPtr<AActor> Target;
+        float StageStarted = 0.f;
+        bool bStartedPickup = false, bStartedDrop = false, bTerminal = false;
+    };
+    TMap<FString, FAutoTransportJob> AutoJobs;
+    void UpdateAutoJobs();
+    void ApplyAutoJobs(const TSharedPtr<FJsonObject>& Response);
+    FString LastFleetCountCommand, FleetCountAck, FleetCountMessage;
 	void UpdateChargingStations();
 	int32 ChargingBay = 1;
 	bool bChargingBayAvailable = true;

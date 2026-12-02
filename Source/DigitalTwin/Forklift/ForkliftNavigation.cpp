@@ -341,7 +341,7 @@ void AAutomatedForklift::StopNavigation()
 	NavigationStatus = TEXT("자동 탐색 중지");
 }
 
-bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet)
+bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet, bool bMonitorAssigned)
 {
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
 	if (!GetWorld() || !IsValid(Pallet) || (!Pallet->IsA<APallet>() && !Pallet->IsA<AWoodPallet>())) return false;
@@ -375,6 +375,7 @@ bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet)
 	NavigationRoute.Reset();
 	NavigationReplanTime = 0.f;
 	NavigationPickupTarget = Pallet;
+	MonitorPickupTarget = bMonitorAssigned ? Pallet : nullptr;
 	bNavigationPickupTask = true;
 	bNavigationPickupLowering = LiftCm > 20.f;
 	NavigationPickupLiftCommand = 0.f;
@@ -1126,7 +1127,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 			{
 				AActor* PickupTarget = NavigationPickupTarget.Get();
 				const auto* PickupController = Cast<AForkliftPlayerController>(GetController());
-				if (!PickupController || PickupController->GetSelectedWorkTarget() != PickupTarget)
+				if (MonitorPickupTarget.Get() != PickupTarget && (!PickupController || PickupController->GetSelectedWorkTarget() != PickupTarget))
 				{ StopNavigation(); NavigationStatus = TEXT("선택 대상이 바뀌어 자동 집기를 중지했습니다"); return; }
 				const float HeadingError = FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw));
 				if (FMath::Abs(HeadingError) > FMath::DegreesToRadians(3.f))

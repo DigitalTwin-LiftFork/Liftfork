@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
-ACTIVE = {"assigned", "moving", "unloading", "withdrawing"}
+ACTIVE = {"assigned", "picking", "moving", "unloading", "withdrawing"}
 STAGES = ACTIVE | TERMINAL
 
 
@@ -31,15 +31,22 @@ class Coordinator:
         for table in ('jobs', 'receipts'):
             if 'archived' not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
                 self.db.execute(f'ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+        columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
+        for name, declaration in [('mode', "TEXT NOT NULL DEFAULT 'manual'"),
+                                  ('source', "TEXT NOT NULL DEFAULT ''"),
+                                  ('vehicle_id', 'INTEGER NOT NULL DEFAULT 1')]:
+            if name not in columns:
+                self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
         # A restarted server never silently re-dispatches a previously assigned job.
         self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
-                        "WHERE status IN ('assigned','moving','unloading','withdrawing')", (time.time(),))
+                        "WHERE status IN ('assigned','picking','moving','unloading','withdrawing')", (time.time(),))
         self.db.commit()
         self.snapshot = {}
         self.seen = 0.0
         self.session = None
         self.charging_command = None
         self.battery_test_command = None
+        self.fleet_count_command = None
         self.lock = RLock()
 
     def rows(self):
@@ -55,7 +62,7 @@ class Coordinator:
             for slot in slots:
                 job = next((j for j in jobs if j["destination"] == slot["id"] and j["status"] not in TERMINAL), None)
                 slot["reserved_by"] = job["id"] if job else None
-            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts WHERE archived=0 ORDER BY created DESC")]}
+            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "fleet_count_pending": self.fleet_count_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts WHERE archived=0 ORDER BY created DESC")]}
 
     def create(self, data):
         with self.lock:
@@ -78,6 +85,49 @@ class Coordinator:
                             (job_id, pallet, destination, now, now))
             self.db.commit()
             return {"id": job_id}
+
+    def set_fleet_count(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
+            total = data.get('total')
+            if isinstance(total, bool) or not isinstance(total, int) or total not in range(1, 5):
+                raise ValueError('전체 차량 수는 1~4대입니다')
+            if self.fleet_count_command:
+                raise ValueError('이전 차량 수 변경이 반영되는 중입니다')
+            active = [j for j in self.rows() if j['mode'] == 'auto' and j['status'] not in TERMINAL]
+            if any(j['vehicle_id'] > total for j in active):
+                raise ValueError('제거할 차량에 진행 중인 자동 운반이 있습니다')
+            self.fleet_count_command = {'id': uuid.uuid4().hex, 'total': total}
+            return {'ok': True, 'id': self.fleet_count_command['id']}
+
+    def create_auto(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
+            source, destination = str(data.get('source', '')), str(data.get('destination', ''))
+            vehicle_id = data.get('vehicle_id')
+            if isinstance(vehicle_id, bool) or not isinstance(vehicle_id, int) or vehicle_id not in range(1, 5):
+                raise ValueError('차량 F-01~F-04를 선택하세요')
+            vehicles = self.snapshot.get('simulation', {}).get('fleet', [])
+            if not any(v.get('id') == vehicle_id for v in vehicles):
+                raise ValueError('선택한 지게차가 현재 배치되지 않았습니다')
+            slots = {s['id']: s for s in self.snapshot.get('slots', [])}
+            start, finish = slots.get(source), slots.get(destination)
+            if not start or start.get('kind') or not start.get('occupied') or not start.get('pallet'):
+                raise ValueError('팔레트가 있는 출발 선반을 선택하세요')
+            if not finish or finish.get('kind') or finish.get('occupied') or finish.get('blocked') or source == destination:
+                raise ValueError('비어 있는 다른 목적지 선반을 선택하세요')
+            pallet = start['pallet']
+            if any(j['status'] not in TERMINAL and
+                   (j['pallet'] == pallet or j['destination'] == destination or
+                    (j['mode'] == 'auto' and j['vehicle_id'] == vehicle_id)) for j in self.rows()):
+                raise ValueError('팔레트, 목적지 또는 차량에 진행 중인 작업이 있습니다')
+            job_id, now = uuid.uuid4().hex[:12], time.time()
+            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) VALUES(?,?,?,'queued',?,?,'auto',?,?)",
+                            (job_id, pallet, destination, now, now, source, vehicle_id))
+            self.db.commit()
+            return {'id': job_id, 'pallet': pallet}
 
     def inbound(self, data):
         with self.lock:
@@ -167,11 +217,12 @@ class Coordinator:
                 raise ValueError("이미 연결된 지게차 세션이 있습니다")
             if session != self.session:
                 self.db.execute("UPDATE jobs SET status='interrupted', message='시뮬레이션 재시작 후 현장 확인 필요', updated=? "
-                                "WHERE status IN ('assigned','moving','unloading','withdrawing') AND session<>?",
+                                "WHERE status IN ('assigned','picking','moving','unloading','withdrawing') AND session<>?",
                                 (time.time(), session))
             if self.session and session != self.session:
                 self.charging_command = None
                 self.battery_test_command = None
+                self.fleet_count_command = None
             self.db.execute("UPDATE receipts SET status='interrupted',message='플레이 재시작: 이전 생성 명령 중단' WHERE status='pending' AND session<>?", (session,))
             self.session = session
             inbound_ack = data.get('inbound_ack')
@@ -185,6 +236,8 @@ class Coordinator:
                 self.charging_command = None
             if self.battery_test_command and data.get("battery_test_ack") == self.battery_test_command["id"]:
                 self.battery_test_command = None
+            if self.fleet_count_command and data.get('fleet_count_ack') == self.fleet_count_command['id']:
+                self.fleet_count_command = None
             self.snapshot = data
             self.seen = time.time()
             report = data.get("report")
@@ -200,12 +253,28 @@ class Coordinator:
                             report = dict(report, message="하역 완료 보고와 실제 선반 위치가 일치하지 않습니다")
                     self.db.execute("UPDATE jobs SET status=?,message=?,updated=? WHERE id=?",
                                     (status, str(report.get("message", ""))[:500], self.seen, row["id"]))
-            current = self.db.execute("SELECT * FROM jobs WHERE session=? AND status IN "
+            auto_ack = []
+            for auto_report in data.get('auto_reports', []):
+                row = self.db.execute("SELECT * FROM jobs WHERE id=? AND session=? AND mode='auto'", (auto_report.get('id'), session)).fetchone()
+                status = auto_report.get('status')
+                if not row or row['status'] in TERMINAL or status not in STAGES:
+                    continue
+                if status == 'completed':
+                    slot = next((s for s in data.get('slots', []) if s['id'] == row['destination']), None)
+                    vehicle = next((v for v in data.get('simulation', {}).get('fleet', []) if v.get('id') == row['vehicle_id']), None)
+                    if not slot or slot.get('pallet') != row['pallet'] or not vehicle or vehicle.get('loaded'):
+                        status = 'failed'
+                        auto_report = dict(auto_report, message='하역 완료 보고와 목적지 선반·차량 적재 상태가 일치하지 않습니다')
+                self.db.execute('UPDATE jobs SET status=?,message=?,updated=? WHERE id=?',
+                                (status, str(auto_report.get('message', ''))[:500], self.seen, row['id']))
+                if status in TERMINAL:
+                    auto_ack.append(row['id'])
+            current = self.db.execute("SELECT * FROM jobs WHERE mode='manual' AND session=? AND status IN "
                                       "('assigned','moving','unloading','withdrawing') LIMIT 1", (session,)).fetchone()
             battery = data.get("battery", {})
             battery_available = battery.get("percent", 100) > battery.get("low_threshold", 20) and battery.get("state") not in {"waiting", "returning", "connecting", "charging", "disconnecting"}
             if current is None and data.get("ready") and battery_available and not report and not self.charging_command and not self.battery_test_command:
-                for row in self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created"):
+                for row in self.db.execute("SELECT * FROM jobs WHERE status='queued' AND mode='manual' ORDER BY created"):
                     if row["pallet"] != data.get("loaded"):
                         continue
                     slot = next((s for s in data.get("slots", []) if s["id"] == row["destination"]), None)
@@ -214,9 +283,23 @@ class Coordinator:
                                         (session, self.seen, row["id"]))
                         current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
                         break
+            vehicles = {v.get('id'): v for v in data.get('simulation', {}).get('fleet', [])}
+            for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND status='queued' ORDER BY created"):
+                vehicle = vehicles.get(row['vehicle_id'])
+                if not vehicle or vehicle.get('loaded') or not battery_available:
+                    continue
+                if row['vehicle_id'] == 1 and current:
+                    continue
+                start = next((s for s in data.get('slots', []) if s['id'] == row['source']), None)
+                finish = next((s for s in data.get('slots', []) if s['id'] == row['destination']), None)
+                if not start or start.get('pallet') != row['pallet'] or not finish or finish.get('occupied'):
+                    self.db.execute("UPDATE jobs SET status='failed',message='출발 또는 목적지 선반 상태가 변경됨',updated=? WHERE id=?", (self.seen, row['id']))
+                    continue
+                self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=? WHERE id=?", (session, self.seen, row['id']))
+            auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','moving','unloading','withdrawing')", (session,))]
             self.db.commit()
             receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
-            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command}
+            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command, "fleet_count_command": self.fleet_count_command, "auto_jobs": auto_jobs, "auto_ack": auto_ack}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -257,6 +340,10 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.coordinator.inbound(data)
             elif self.path == "/api/history":
                 result = self.server.coordinator.archive(data)
+            elif self.path == "/api/fleet-count":
+                result = self.server.coordinator.set_fleet_count(data)
+            elif self.path == "/api/auto-jobs":
+                result = self.server.coordinator.create_auto(data)
             elif self.path == "/api/jobs":
                 result = self.server.coordinator.create(data)
             elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):

@@ -266,5 +266,49 @@ class TransportTests(unittest.TestCase):
             second.db.close()
 
 
+    def auto_fixture(self):
+        self.data['slots'][1].update(occupied=True, pallet='P-001')
+        self.data['simulation'] = {'fleet': [{'id': 1, 'loaded': ''}, {'id': 2, 'loaded': ''}]}
+        self.c.sync(copy.deepcopy(self.data))
+
+    def test_total_vehicle_count_command_and_ack(self):
+        self.auto_fixture()
+        for bad in (0, 5, True, 2.5):
+            with self.assertRaises(ValueError):
+                self.c.set_fleet_count({'total': bad})
+        command = self.c.set_fleet_count({'total': 2})
+        self.assertTrue(self.c.state()['fleet_count_pending'])
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['fleet_count_command']['id'], command['id'])
+        self.data['fleet_count_ack'] = command['id']
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['fleet_count_command'])
+
+    def test_auto_rack_job_dispatch_and_verified_completion(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})['id']
+        response = self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(response['auto_jobs'][0]['id'], job)
+        self.assertIsNone(response['job'])
+        self.data['auto_reports'] = [{'id': job, 'status': 'picking', 'message': 'RGB-D'}]
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'], 'picking')
+        with self.assertRaises(ValueError):
+            self.c.set_fleet_count({'total': 1})
+        self.data['auto_reports'] = [{'id': job, 'status': 'completed', 'message': '하역'}]
+        self.data['slots'][0].update(occupied=True, pallet='P-001')
+        self.data['slots'][1].update(occupied=False, pallet='')
+        self.assertIn(job, self.c.sync(copy.deepcopy(self.data))['auto_ack'])
+        self.assertEqual(self.c.rows()[0]['status'], 'completed')
+
+    def test_auto_rack_job_rejects_false_completion_and_duplicate_vehicle(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})['id']
+        with self.assertRaises(ValueError):
+            self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})
+        self.c.sync(copy.deepcopy(self.data))
+        self.data['auto_reports'] = [{'id': job, 'status': 'completed', 'message': '잘못된 완료 보고'}]
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'], 'failed')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

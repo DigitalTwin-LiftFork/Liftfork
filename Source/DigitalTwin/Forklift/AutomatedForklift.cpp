@@ -2351,7 +2351,8 @@ void AAutomatedForklift::ToggleAutoPickup()
 	// motion and report that condition rather than lowering blindly.
 	if (ReachCm > 3.f) UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_PICK] partial-reach restart: currentReach=%.1fcm; remaining insertion will be recomputed"), ReachCm);
 	const AForkliftPlayerController* PickupController = Cast<AForkliftPlayerController>(GetController());
-	AutoPickupSelectedPallet = PickupController ? PickupController->GetSelectedWorkTarget() : nullptr;
+	AutoPickupSelectedPallet = MonitorPickupTarget.IsValid() ? MonitorPickupTarget.Get() : (PickupController ? PickupController->GetSelectedWorkTarget() : nullptr);
+	MonitorPickupTarget.Reset();
 	bPickupPrepositionLift = false;
 	if (AutoPickupSelectedPallet.IsValid() && LeftForkCollision && RightForkCollision)
 	{

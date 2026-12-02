@@ -476,7 +476,7 @@ public:
 	void NotifyAutoPickupButtonClick(bool bInsideButton, const FVector2D& ScreenPosition);
 
 	void ToggleAutoPickup();
-	bool StartNavigationToSelectedPallet(AActor* Pallet);
+	bool StartNavigationToSelectedPallet(AActor* Pallet, bool bMonitorAssigned = false);
 
 		bool IsNavigationActive() const { return bNavigationActive || RackDropPhase != ERackDropPhase::Idle; }
 	static FBox2D NavigationButtonRect(float Height) { return FBox2D(FVector2D(24.f,Height-154.f),FVector2D(264.f,Height-112.f)); }
@@ -608,6 +608,7 @@ private:
 	float NavigationTrackingWaitStart = -1.f;
 	bool bNavigationActive = false, bNavigationGoalSet = false, bNavigationGoalIsManual = false;
 	TWeakObjectPtr<AActor> NavigationPickupTarget;
+	TWeakObjectPtr<AActor> MonitorPickupTarget;
 	bool bNavigationPickupTask = false;
 	bool bNavigationPickupLowering = false;
 	float NavigationPickupLiftCommand = 0.f, NavigationPickupLowerProgressLift = 0.f, NavigationPickupLowerProgressTime = 0.f;

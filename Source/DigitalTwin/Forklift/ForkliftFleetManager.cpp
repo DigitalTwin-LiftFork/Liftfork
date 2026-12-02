@@ -57,10 +57,11 @@ bool AForkliftFleetManager::IsSpawnAreaClear(const FVector& Location, const AAut
 	return true;
 }
 
-bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
+bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 TargetWorkers)
 {
 	if (!GetWorld() || !IsValid(LeadForklift)) return false;
-	if (PatrolForklifts.Num() >= PatrolFleetSize) return true;
+	if (PatrolForklifts.Num() >= TargetWorkers) return true;
+	const int32 Missing = TargetWorkers - PatrolForklifts.Num();
 	const FVector Origin = LeadForklift->GetActorLocation();
 	const FRotator Rotation = LeadForklift->GetActorRotation();
 	TArray<FVector> SpawnLocations;
@@ -69,7 +70,7 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 	const float CandidateRadii[] = {1600.f, 2000.f, 2400.f, 3000.f, 3700.f, 4500.f, 5400.f, 6400.f};
 	for (const float Radius : CandidateRadii)
 	{
-		for (int32 Direction = 0; Direction < 16 && SpawnLocations.Num() < PatrolFleetSize; ++Direction)
+		for (int32 Direction = 0; Direction < 16 && SpawnLocations.Num() < Missing; ++Direction)
 		{
 			const float Angle = 2.f * UE_PI * static_cast<float>(Direction) / 16.f;
 			const FVector Offset = (Right * FMath::Cos(Angle) + Forward * FMath::Sin(Angle)) * Radius;
@@ -86,11 +87,11 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 			}
 			if (bSeparatedFromPlanned) SpawnLocations.Add(Candidate);
 		}
-		if (SpawnLocations.Num() >= PatrolFleetSize) break;
+		if (SpawnLocations.Num() >= Missing) break;
 	}
-	if (SpawnLocations.Num() != PatrolFleetSize)
+	if (SpawnLocations.Num() != Missing)
 	{
-		UE_LOG(LogTemp, Error, TEXT("[FORKLIFT_FLEET] Could not find 3 clear patrol spawn locations; found %d. Player forklift was left unchanged."), SpawnLocations.Num());
+		UE_LOG(LogTemp, Error, TEXT("[FORKLIFT_FLEET] Could not find the requested clear patrol spawn locations; found %d. Player forklift was left unchanged."), SpawnLocations.Num());
 		return false;
 	}
 
@@ -114,7 +115,41 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift)
 		Spawned.Add(NewForklift);
 	}
 	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Deployed exactly %d separate patrol forklifts; player forklift remains untouched."), Spawned.Num());
-	return Spawned.Num() == PatrolFleetSize;
+	return Spawned.Num() == Missing;
+}
+
+bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklift, int32 Total, FString& Error)
+{
+	if (!IsValid(LeadForklift) || Total < 1 || Total > 4) { Error = TEXT("전체 차량 수는 1~4대입니다"); return false; }
+	if (bStagingOperationActive || bStagingPreparationPending || bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty())
+	{ Error = TEXT("편대 작업 중에는 차량 수를 변경할 수 없습니다"); return false; }
+	RegisterForklift(LeadForklift);
+	const int32 Workers = Total - 1;
+	if (Workers > PatrolForklifts.Num())
+	{
+		if (!DeployFleet(LeadForklift, Workers)) { Error = TEXT("추가 차량을 배치할 빈 공간이 없습니다"); return false; }
+	}
+	else if (Workers < PatrolForklifts.Num())
+	{
+		for (int32 Index = PatrolForklifts.Num() - 1; Index >= Workers; --Index)
+		{
+			AAutomatedForklift* Worker = PatrolForklifts[Index];
+			if (IsValid(Worker) && (Worker->HasSupportedPallet() || (Worker->GetAutoPickupState() == EAutoPickupState::Inserting || Worker->GetAutoPickupState() == EAutoPickupState::Lifting)))
+			{ Error = TEXT("제거할 차량이 운반 또는 주행 중입니다. 정지 후 다시 시도하세요"); return false; }
+		}
+		for (int32 Index = PatrolForklifts.Num() - 1; Index >= Workers; --Index)
+		{
+			AAutomatedForklift* Worker = PatrolForklifts[Index];
+			PatrolForklifts.RemoveAt(Index);
+			AllForklifts.Remove(Worker);
+			if (IsValid(Worker)) { Worker->StopFleetWork(); Worker->Destroy(); }
+		}
+		NextFleetId = Total;
+	}
+	ConfiguredWorkerCount = Workers;
+	Error = FString::Printf(TEXT("전체 차량 %d대 배치 완료"), Total);
+	LeadForklift->SetFleetOperationMessage(Error);
+	return true;
 }
 
 void AForkliftFleetManager::ToggleFleetOperation(AAutomatedForklift* RequestingForklift)
@@ -131,13 +166,26 @@ void AForkliftFleetManager::ToggleFleetOperation(AAutomatedForklift* RequestingF
 		return;
 	}
 	RegisterForklift(RequestingForklift);
-	if (PatrolForklifts.Num() < PatrolFleetSize && !DeployFleet(RequestingForklift))
+	if (ConfiguredWorkerCount == 0)
+	{
+		RequestingForklift->SetFleetOperationMessage(TEXT("모니터에서 전체 차량 1대로 설정됨"));
+		return;
+	}
+	if (PatrolForklifts.Num() < ConfiguredWorkerCount && !DeployFleet(RequestingForklift, ConfiguredWorkerCount))
 	{
 		RequestingForklift->SetFleetOperationMessage(TEXT("순찰 지게차 3대를 배치할 공간을 찾지 못했습니다"));
 		return;
 	}
 
 	StagingLeadForklift = RequestingForklift;
+	if (ConfiguredWorkerCount < PatrolFleetSize)
+	{
+		for (AAutomatedForklift* Worker : PatrolForklifts)
+			if (IsValid(Worker) && !Worker->IsNavigationActive()) Worker->ToggleNavigation();
+		bFleetMoving = true;
+		RequestingForklift->SetFleetOperationMessage(FString::Printf(TEXT("편대 %d대 순찰 중"), ConfiguredWorkerCount));
+		return;
+	}
 	if (!PrepareStagingOperation(RequestingForklift))
 	{
 		// The current one-floor Factory keeps stock on racks and has no three
@@ -477,6 +525,7 @@ bool AForkliftFleetManager::IsRackSlotOccupied(int32 Zone, int32 Slot) const
 
 void AForkliftFleetManager::TryStartPlayerDeliveryTasks()
 {
+	if (ConfiguredWorkerCount < PatrolFleetSize) return;
 	if (bStagingOperationActive || bStagingPreparationPending || !bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty() || !GetWorld()) return;
 	const float Now = GetWorld()->GetTimeSeconds();
 	if (LastDispatchAttemptSeconds >= 0.f && Now - LastDispatchAttemptSeconds < 2.f) return;

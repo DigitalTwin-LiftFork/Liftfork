@@ -16,16 +16,19 @@
 <div id="panelInventory" hidden><section class="card"><h2>선반 현황</h2><label>구역<select id="zone"><option>A</option><option>B</option><option>C</option><option>D</option><option>E</option><option>F</option></select></label><p class="muted">위에서부터 3층 · 2층 · 1층 / 갈색: 사용 중 / 녹색: 운반 예약</p><div class="table-wrap"><div class="slots" id="slots"></div></div></section><div class="grid"><section class="card"><h2>팔레트 위치</h2><label>번호 · 위치 검색<input id="inventorySearch" placeholder="예: IN- 또는 A-02"></label><div class="table-wrap"><table><thead><tr><th>번호</th><th>현재 위치</th></tr></thead><tbody id="inventory"></tbody></table></div></section><section class="card"><h2>공장 구역 안내</h2><div class="table-wrap"><table><thead><tr><th>구역</th><th>용도</th></tr></thead><tbody id="areas"></tbody></table></div></section></div></div>
 <div id="panelCharging" hidden><div class="grid"><section class="card"><h2>배터리 · 자동 충전</h2><p id="batteryStatus">Factory 배터리 상태 대기</p><progress id="batteryLevel" max="100" value="0"></progress><div class="actions"><button type="button" id="chargeGo">충전소 이동</button><button type="button" id="chargeCancel" class="ghost">충전 요청 취소</button></div><p class="muted">20% 이하 자동 복귀 → 접점 정렬 → 충전기 승인 → 충전 → 접점 해제</p></section><section class="card"><h2>테스트용 잔량 설정</h2><p class="muted">실제 충전과 별개로 시뮬레이션 잔량을 0~100% 범위에서 올리거나 내립니다.</p><form id="batteryForm"><label>원하는 배터리 잔량 · %<input id="batteryTarget" type="number" min="0" max="100" step="0.1" value="19" required></label><button type="submit" id="batteryApply">입력 잔량 적용</button></form><div class="actions"><button type="button" id="batteryMinus10" class="ghost">−10%</button><button type="button" id="batteryMinus1" class="ghost">−1%</button><button type="button" id="batteryPlus10" class="ghost">+10%</button></div><div class="actions"><button type="button" id="batteryLow">19% 복귀 테스트</button><button type="button" id="battery50" class="ghost">50%</button><button type="button" id="battery100" class="ghost">100%</button></div><p id="batteryTestStatus" role="status"></p><p class="note">충전 접점 연결 중에는 설정이 잠깁니다. 충전 취소 후 접점 해제가 끝나면 조정할 수 있습니다.</p></section></div></div>
 <div id="panelSimulation" hidden>
-<div class="grid"><section class="card"><h2>편대 차량</h2><p id="fleetStatus">Factory 연결 대기</p><div class="table-wrap"><table><thead><tr><th>차량</th><th>작업</th><th>주행</th><th>안전</th></tr></thead><tbody id="fleetVehicles"></tbody></table></div><p class="note">Factory 화면에서 Y 또는 ‘편대 배치’ 버튼으로 차량 3대를 배치합니다. 공급 팔레트가 없으면 독립 순찰합니다.</p></section>
+<div class="grid"><section class="card"><h2>편대 차량</h2><p id="fleetStatus">Factory 연결 대기</p><div class="table-wrap"><table><thead><tr><th>차량</th><th>작업</th><th>주행</th><th>안전</th></tr></thead><tbody id="fleetVehicles"></tbody></table></div><p class="note">위에서 전체 차량 수를 설정하고 차량별 자동 운반을 배정합니다.</p></section>
 <section class="card"><h2>안전 · 카메라 자동 집기</h2><p id="safetyStatus">안전 상태 대기</p><p id="zoneStatus" class="muted"></p><p id="cameraStatus">카메라 상태 대기</p><p class="note">Factory 화면에서 T: 이동 장애물 시험, X: 비상 정지, Tab: 대상 지도. 대상 선택 뒤 카메라 자동 집기가 시작됩니다.</p></section></div>
+<div class="grid"><section class="card"><h2>전체 차량 수</h2><p class="muted">F-01 조종 차량을 포함해 1~4대를 배치합니다.</p><form id="fleetCountForm"><label>차량 수<select id="fleetCountSelect"><option value="1">1대</option><option value="2">2대</option><option value="3">3대</option><option value="4">4대</option></select></label><button id="fleetCountApply" type="submit">차량 수 적용</button></form><p id="fleetCountResult" role="status"></p></section>
+<section class="card"><h2>차량별 자동 운반</h2><p class="muted">출발 선반의 팔레트를 RGB-D로 자동 집고 목적지 선반에 내려놓습니다.</p><form id="autoTransportForm"><label>작업 차량<select id="autoVehicle" required></select></label><label>출발 선반 · 적재 팔레트<select id="autoSource" required></select></label><label>목적지 선반 · 빈 자리<select id="autoDestination" required></select></label><button id="autoTransportApply" type="submit">자동 운반 배정</button></form><p id="autoTransportResult" role="status"></p></section></div>
 <div class="grid"><section class="card"><h2>LiDAR · SLAM 미니맵</h2><canvas id="simulationMap" width="300" height="300" style="max-width:100%;background:#20313f;border-radius:8px" aria-label="지게차 주변 SLAM 지도"></canvas><p id="slamStatus" class="muted">지도 수신 대기</p></section>
 <section class="card"><h2>구성 안내</h2><p>기존 물리 주행·충전 도킹·입출고 운반을 유지하고, 편대 안전 감시와 카메라 대상 선택을 연결했습니다.</p><p>오른쪽 상태는 실제 Factory 플레이에서 전달한 값입니다. 연결이 없으면 마지막 값 대신 대기 상태를 표시합니다.</p></section></div></div>
 </main><script>
 const $=id=>document.getElementById(id);
-const names={queued:"집기 대기",assigned:"배정",moving:"이동 중",unloading:"하역 중",withdrawing:"포크 회수",completed:"완료",failed:"실패",cancelled:"취소",interrupted:"중단 확인 필요"};
+const names={queued:"집기 대기",assigned:"배정",picking:"자동 집기 중",moving:"이동 중",unloading:"하역 중",withdrawing:"포크 회수",completed:"완료",failed:"실패",cancelled:"취소",interrupted:"중단 확인 필요"};
 const terminal=["completed","failed","cancelled","interrupted"]; let state={slots:[]}; const receiptDestinations={};
 function jobReason(j){
  if(j.status!=="queued")return j.message;
+ if(j.mode==="auto")return "F-"+String(j.vehicle_id).padStart(2,"0")+"가 "+j.source+" 팔레트 집기를 기다립니다";
  if(!state.online)return "Factory 연결을 기다립니다";
  const s=state.snapshot||{};
  if(!(s.pallets||[]).some(p=>p.id===j.pallet))return "현재 공장에 없는 팔레트입니다. 취소 후 현재 번호로 등록하세요.";
@@ -44,7 +47,14 @@ function options(el,values){const old=el.value;el.replaceChildren(...values.map(
 async function post(url,data){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(data)});const d=await r.json();if(!r.ok)throw Error(d.error);return d}
 function renderSimulation(){
  const sim=state.online?state.snapshot?.simulation:null;
- $("fleetStatus").textContent=sim?"편대 "+sim.fleet_count+"/3대 · "+sim.fleet_status:"Factory 연결 대기";
+ $("fleetStatus").textContent=sim?"전체 "+(1+sim.fleet_count)+"/4대 · "+sim.fleet_status:"Factory 연결 대기";
+ if(sim && !$("fleetCountSelect").dataset.initialized){$("fleetCountSelect").value=String(1+sim.fleet_count);$("fleetCountSelect").dataset.initialized="1";}
+ $("fleetCountApply").disabled=!sim||state.fleet_count_pending;
+ $("fleetCountResult").textContent=state.fleet_count_pending?"차량 수 변경 반영 중":sim?.fleet_count_message||"";
+ options($("autoVehicle"),(sim?.fleet||[]).map(v=>[String(v.id),"F-"+String(v.id).padStart(2,"0")+(v.player?" · 조종 차량":"")]));
+ options($("autoSource"),state.slots.filter(x=>!x.kind&&x.occupied&&x.pallet).map(x=>[x.id,x.id+" · "+x.pallet]));
+ options($("autoDestination"),state.slots.filter(x=>!x.kind&&!x.occupied&&!x.blocked&&!x.reserved_by&&x.id!==$("autoSource").value).map(x=>[x.id,x.id]));
+ $("autoTransportApply").disabled=!sim||!$("autoVehicle").value||!$("autoSource").value||!$("autoDestination").value;
  $("safetyStatus").textContent=sim?"안전: "+sim.safety_status+(sim.emergency_stop?" · 비상 정지 활성":""):"안전 상태 대기";
  $("zoneStatus").textContent=sim?.safety_zones?.length?sim.safety_zones.map(z=>z.name+" · "+(z.type==="no_entry"?"진입 금지":"제한 "+z.speed_cm_s+"cm/s")).join(" / "):"배치된 안전 구역 없음";
  $("cameraStatus").textContent=sim?"RGB-D 자동 집기: "+sim.pickup_state+" · "+sim.camera_status+" · 센서 프레임 "+sim.camera_frame:"카메라 상태 대기";
@@ -86,6 +96,9 @@ $("batteryMinus1").onclick=()=>setBattery(Math.max(0,state.snapshot.battery.perc
 $("batteryLow").onclick=()=>setBattery(19);
 $("batteryForm").onsubmit=e=>{e.preventDefault();return setBattery($("batteryTarget").valueAsNumber)};
 $("batteryPlus10").onclick=()=>setBattery(Math.min(100,state.snapshot.battery.percent+10));
+$("fleetCountForm").onsubmit=async e=>{e.preventDefault();try{await post("/api/fleet-count",{total:Number($("fleetCountSelect").value)});$("fleetCountResult").textContent="차량 수 변경 요청됨";await refresh()}catch(err){$("fleetCountResult").textContent=err.message}};
+$("autoSource").onchange=renderSimulation;
+$("autoTransportForm").onsubmit=async e=>{e.preventDefault();try{const source=$("autoSource").value,destination=$("autoDestination").value,vehicle_id=Number($("autoVehicle").value);await post("/api/auto-jobs",{source,destination,vehicle_id});$("autoTransportResult").textContent=`F-${String(vehicle_id).padStart(2,"0")} · ${source} → ${destination} 자동 운반 등록`;await refresh()}catch(err){$("autoTransportResult").textContent=err.message}};
 $("battery50").onclick=()=>setBattery(50); $("battery100").onclick=()=>setBattery(100);
 $("inboundForm").onsubmit=async e=>{e.preventDefault();$("inboundSubmit").disabled=true;try{const r=await post("/api/inbound",{item:$("inboundItem").value,mass_kg:$("inboundMass").valueAsNumber});$("message").textContent=r.pallet+" · "+r.bay+" 생성 요청됨";await refresh()}catch(e){$("message").textContent=e.message;$("inboundSubmit").disabled=!state.online}};
 $("outboundForm").onsubmit=async e=>{e.preventDefault();try{await post("/api/jobs",{pallet:$("outboundPallet").value,destination:$("outboundBay").value});$("message").textContent="출고 운반 등록 · 선택한 팔레트를 집으면 출발합니다";await refresh()}catch(e){$("message").textContent=e.message}};
@@ -96,7 +109,7 @@ async function archiveRecords(kind,id){try{const result=await post("/api/history
 $("clearJobs").onclick=()=>archiveRecords("jobs"); $("clearReceipts").onclick=()=>archiveRecords("receipts");
 function renderJobs(){
  $("jobs").replaceChildren();$("historyJobs").replaceChildren();
- for(const j of state.jobs){const tr=document.createElement("tr");const done=terminal.includes(j.status);cell(tr,j.pallet);cell(tr,j.destination);const status=cell(tr,"");const badge=document.createElement("span");badge.className="badge";badge.textContent=names[j.status]||j.status;status.append(badge);cell(tr,jobReason(j));const td=cell(tr,"");const b=document.createElement("button");
+ for(const j of state.jobs){const tr=document.createElement("tr");const done=terminal.includes(j.status);cell(tr,(j.mode==="auto"?"F-"+String(j.vehicle_id).padStart(2,"0")+" · 자동 · "+j.source+" / ":"")+j.pallet);cell(tr,j.destination);const status=cell(tr,"");const badge=document.createElement("span");badge.className="badge";badge.textContent=names[j.status]||j.status;status.append(badge);cell(tr,jobReason(j));const td=cell(tr,"");const b=document.createElement("button");
  if(done){b.textContent="삭제";b.className="ghost danger";b.onclick=()=>archiveRecords("jobs",j.id)}else{b.textContent=j.cancel_requested?"취소 요청됨":"취소";b.className="ghost";b.disabled=!!j.cancel_requested;b.onclick=async()=>{try{await post("/api/jobs/"+j.id+"/cancel",{});await refresh()}catch(e){$("message").textContent=e.message}}}td.append(b);$(done?"historyJobs":"jobs").append(tr)}
  for(const id of ["jobs","historyJobs"]){if(!$(id).children.length){const row=document.createElement("tr");const td=cell(row,id==="jobs"?"진행 중인 작업이 없습니다":"지난 작업 이력이 없습니다");td.colSpan=5;td.className="empty";$(id).append(row)}}
 }
