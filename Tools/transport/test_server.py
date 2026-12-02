@@ -127,11 +127,43 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
         self.assertFalse(self.c.state()['battery_test_pending'])
 
-    def test_battery_test_rejects_invalid_or_increasing_values(self):
+    def test_battery_test_rejects_invalid_values(self):
         self.battery_snapshot()
-        for value in [None,True,'19',-1,101,float('nan'),float('inf'),81]:
+        for value in [None,True,'19',-1,101,float('nan'),float('inf')]:
             with self.subTest(value=value):
                 with self.assertRaises(ValueError): self.c.battery_test(dict(percent=value))
+
+    def test_battery_test_accepts_full_range_and_increases(self):
+        self.battery_snapshot()
+        for percent in [0, 19, 81, 100]:
+            command=self.c.battery_test(dict(percent=percent))
+            self.assertEqual(self.c.sync(copy.deepcopy(self.data))['battery_test_command']['percent'],percent)
+            self.data['battery_test_ack']=command['id']
+            self.c.sync(copy.deepcopy(self.data))
+
+    def test_archive_jobs_keeps_active_and_audit_rows(self):
+        job=self.job()
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='jobs',id=job))
+        self.assertEqual(self.c.archive(dict(kind='jobs'))['removed'],0)
+        self.c.cancel(job)
+        self.assertEqual(self.c.archive(dict(kind='jobs',id=job))['removed'],1)
+        self.assertEqual(self.c.state()['jobs'],[])
+        self.assertEqual(self.c.db.execute('SELECT status FROM jobs WHERE id=?',(job,)).fetchone()[0],'cancelled')
+        self.assertEqual(self.c.archive(dict(kind='jobs'))['removed'],0)
+
+    def test_archive_receipts_does_not_remove_cargo_or_pending(self):
+        self.floor_data(); receipt=self.c.inbound(dict(item='상자',mass_kg=150))
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
+        self.data['pallets'].append(dict(id=receipt['pallet']))
+        self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
+        self.c.sync(copy.deepcopy(self.data))
+        job=self.c.create(dict(pallet=receipt['pallet'],destination='A-01'))['id']
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
+        self.c.cancel(job)
+        self.assertEqual(self.c.archive(dict(kind='receipts'))['removed'],1)
+        self.assertEqual(self.c.state()['receipts'],[])
+        self.assertTrue(any(p['id']==receipt['pallet'] for p in self.c.state()['snapshot']['pallets']))
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='unknown'))
 
     def test_battery_test_rejects_connected_charger(self):
         self.battery_snapshot()

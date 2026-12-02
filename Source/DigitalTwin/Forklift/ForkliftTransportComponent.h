@@ -30,7 +30,7 @@ public:
 	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin="1", ClampMax="20")) float ContactLongitudinalToleranceCm = 5.f;
 	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin=".5", ClampMax="10")) float ContactYawToleranceDeg = 3.f;
 	bool IsChargingMotionLocked() const;
-	bool LowerBatteryForTest(float RequestedPercent);
+	bool SetBatteryForTest(float RequestedPercent);
 	static FBox2D BatteryPanelRect(float ViewWidth);
 	void ApplyChargingInterlock();
 	float GetChargePowerKW() const { return DeliveredChargePowerKW; }

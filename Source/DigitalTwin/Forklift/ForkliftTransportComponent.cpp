@@ -89,11 +89,11 @@ FBox2D UForkliftTransportComponent::BatteryPanelRect(float ViewWidth)
 	return FBox2D(FVector2D(X,12.f), FVector2D(X + Width,56.f));
 }
 
-bool UForkliftTransportComponent::LowerBatteryForTest(float RequestedPercent)
+bool UForkliftTransportComponent::SetBatteryForTest(float RequestedPercent)
 {
-	if (!FMath::IsFinite(RequestedPercent) || RequestedPercent < 0.f || RequestedPercent > 100.f || RequestedPercent > BatteryPercent + .05f)
+	if (!FMath::IsFinite(RequestedPercent) || RequestedPercent < 0.f || RequestedPercent > 100.f)
 	{
-		BatteryTestMessage = TEXT("잔량 테스트 거부: 현재보다 낮은 0~100% 값을 입력하세요");
+		BatteryTestMessage = TEXT("잔량 테스트 거부: 0~100% 값을 입력하세요");
 		return false;
 	}
 	if (IsChargingMotionLocked())
@@ -101,7 +101,12 @@ bool UForkliftTransportComponent::LowerBatteryForTest(float RequestedPercent)
 		BatteryTestMessage = TEXT("잔량 테스트 잠김: 충전을 취소하고 접점 해제를 기다리세요");
 		return false;
 	}
-	BatteryPercent = FMath::Min(BatteryPercent, RequestedPercent);
+	BatteryPercent = RequestedPercent;
+    if (RequestedPercent > LowBatteryPercent && bChargeRequested)
+    {
+        if (ChargeState == TEXT("returning") && Forklift.IsValid()) Forklift->StopNavigation();
+        bChargeRequested = false; ChargeState = TEXT("idle"); ChargeRetryAt = 0.f;
+    }
 	// A fresh operator test explicitly re-arms automatic return after a prior cancel.
 	bAutoChargeSuppressed = false;
 	bDockChargeInhibited = false;
@@ -777,7 +782,7 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 		if ((*BatteryTest)->TryGetStringField(TEXT("id"), Id) && Id != LastBatteryTestCommand && (*BatteryTest)->TryGetNumberField(TEXT("percent"), Percent))
 		{
 			LastBatteryTestCommand = Id;
-			LowerBatteryForTest(static_cast<float>(Percent));
+			SetBatteryForTest(static_cast<float>(Percent));
 		}
 	}
 	const TSharedPtr<FJsonObject>* ChargingCommand = nullptr;
