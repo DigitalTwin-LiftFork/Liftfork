@@ -47,11 +47,11 @@ private:
 	// Verified pallet specification, expressed in Unreal centimetres.
 	static constexpr float DepthCm = 110.f;
 	static constexpr float WidthCm = 110.f;
-	static constexpr float HeightCm = 15.f;
+	static constexpr float HeightCm = 18.f;
 	static constexpr float DeckThicknessCm = 2.f;
-	static constexpr float ForkOpeningHeightCm = 11.f;
-	static constexpr float ForkOpeningWidthCm = 30.f;
-	static constexpr float ForkOpeningCenterOffsetCm = 25.f;
+	static constexpr float ForkOpeningHeightCm = 14.f;
+	static constexpr float ForkOpeningWidthCm = 45.f;
+	static constexpr float ForkOpeningCenterOffsetCm = 27.5f;
 	UStaticMeshComponent* AddBoard(const TCHAR* Name, const FVector& Location, const FVector& Scale);
 	UBoxComponent* AddCollisionShape(const TCHAR* Name, const FVector& Location, const FVector& HalfExtent);
 	UFUNCTION() void HandlePalletHit(UPrimitiveComponent* HitComponent, AActor* OtherActor, UPrimitiveComponent* OtherComponent, FVector NormalImpulse, const FHitResult& Hit);

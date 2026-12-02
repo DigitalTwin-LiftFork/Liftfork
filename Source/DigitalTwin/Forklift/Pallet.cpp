@@ -8,7 +8,7 @@ APallet::APallet()
 {
 	PrimaryActorTick.bCanEverTick = false;
 	// Actor origin is the centre of the 20 mm lower deck.  A spawned actor at
-	// Z=1 cm therefore rests on the floor while its full height is 15 cm.
+	// Z=1 cm therefore rests on the floor while its full height is 18 cm.
 	CollisionBody = CreateDefaultSubobject<UBoxComponent>(TEXT("PalletCollision"));
 	SetRootComponent(CollisionBody);
 	CollisionBody->SetBoxExtent(FVector(DepthCm * .5f, WidthCm * .5f, DeckThicknessCm * .5f));
@@ -21,22 +21,22 @@ APallet::APallet()
 	CollisionBody->OnComponentHit.AddDynamic(this, &APallet::HandlePalletHit);
 	CollisionBody->SetMobility(EComponentMobility::Movable);
 	CollisionShapes.Add(CollisionBody);
-	// The lower deck top is Z=+1 and the upper deck underside is Z=+12,
-	// leaving the specified 11 cm insertion height.
+	// The lower deck top is Z=+1 and the upper deck underside is Z=+15,
+	// leaving a 14 cm insertion height.
 	AddCollisionShape(TEXT("UpperDeckCollision"), FVector(0.f, 0.f, HeightCm - DeckThicknessCm), FVector(DepthCm * .5f, WidthCm * .5f, DeckThicknessCm * .5f));
-	AddCollisionShape(TEXT("LeftSupportCollision"), FVector(0.f, -47.5f, 6.5f), FVector(DepthCm * .5f, 7.5f, ForkOpeningHeightCm * .5f));
-	AddCollisionShape(TEXT("CenterSupportCollision"), FVector(0.f, 0.f, 6.5f), FVector(DepthCm * .5f, 10.f, ForkOpeningHeightCm * .5f));
-	AddCollisionShape(TEXT("RightSupportCollision"), FVector(0.f, 47.5f, 6.5f), FVector(DepthCm * .5f, 7.5f, ForkOpeningHeightCm * .5f));
-	CargoVisual = AddBoard(TEXT("CargoVisual"), FVector(0,0,54), FVector(1,1,.8));
-	CargoCollision = AddCollisionShape(TEXT("CargoCollision"), FVector(0,0,54), FVector(50,50,40));
+	AddCollisionShape(TEXT("LeftSupportCollision"), FVector(0.f, -52.5f, 8.f), FVector(DepthCm * .5f, 2.5f, ForkOpeningHeightCm * .5f));
+	AddCollisionShape(TEXT("CenterSupportCollision"), FVector(0.f, 0.f, 8.f), FVector(DepthCm * .5f, 5.f, ForkOpeningHeightCm * .5f));
+	AddCollisionShape(TEXT("RightSupportCollision"), FVector(0.f, 52.5f, 8.f), FVector(DepthCm * .5f, 2.5f, ForkOpeningHeightCm * .5f));
+	CargoVisual = AddBoard(TEXT("CargoVisual"), FVector(0,0,57), FVector(1,1,.8));
+	CargoCollision = AddCollisionShape(TEXT("CargoCollision"), FVector(0,0,57), FVector(50,50,40));
 	static ConstructorHelpers::FObjectFinder<UStaticMesh> Cube(TEXT("/Engine/BasicShapes/Cube.Cube"));
 	if (Cube.Succeeded())
 	{
 		AddBoard(TEXT("LowerDeck"), FVector::ZeroVector, FVector(1.1f, 1.1f, .02f));
 		AddBoard(TEXT("UpperDeck"), FVector(0.f, 0.f, HeightCm - DeckThicknessCm), FVector(1.1f, 1.1f, .02f));
-		AddBoard(TEXT("LeftSupport"), FVector(0.f, -47.5f, 6.5f), FVector(1.1f, .15f, .11f));
-		AddBoard(TEXT("CenterSupport"), FVector(0.f, 0.f, 6.5f), FVector(1.1f, .20f, .11f));
-		AddBoard(TEXT("RightSupport"), FVector(0.f, 47.5f, 6.5f), FVector(1.1f, .15f, .11f));
+		AddBoard(TEXT("LeftSupport"), FVector(0.f, -52.5f, 8.f), FVector(1.1f, .05f, .14f));
+		AddBoard(TEXT("CenterSupport"), FVector(0.f, 0.f, 8.f), FVector(1.1f, .10f, .14f));
+		AddBoard(TEXT("RightSupport"), FVector(0.f, 52.5f, 8.f), FVector(1.1f, .05f, .14f));
 	}
 }
 
@@ -123,7 +123,7 @@ bool APallet::CanSupportFromForks(const UBoxComponent* LeftTine, const UBoxCompo
 
 float APallet::GetForkSupportSurfaceWorldZ() const
 {
-	// The fork supports the underside of the upper deck (local Z=12 cm).
+	// The fork supports the underside of the upper deck (local Z=15 cm).
 	return GetActorTransform().TransformPosition(FVector(0.f, 0.f, HeightCm - DeckThicknessCm * 1.5f)).Z;
 }
 
@@ -204,6 +204,19 @@ UBoxComponent* APallet::AddCollisionShape(const TCHAR* Name, const FVector& Loca
 void APallet::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
+	// Apply the same geometry to serialized map instances and new pallets.
+	const auto SetSupport = [this](const TCHAR* VisualName, const TCHAR* CollisionName, float Y, float HalfWidth)
+	{
+		if (UBoxComponent* Shape = FindObject<UBoxComponent>(this, CollisionName)) { Shape->SetRelativeLocation(FVector(0.f, Y, 8.f)); Shape->SetBoxExtent(FVector(DepthCm * .5f, HalfWidth, ForkOpeningHeightCm * .5f)); }
+		if (UStaticMeshComponent* Visual = FindObject<UStaticMeshComponent>(this, VisualName)) { Visual->SetRelativeLocation(FVector(0.f, Y, 8.f)); Visual->SetRelativeScale3D(FVector(DepthCm / 100.f, HalfWidth * 2.f / 100.f, ForkOpeningHeightCm / 100.f)); }
+	};
+	SetSupport(TEXT("LeftSupport"), TEXT("LeftSupportCollision"), -52.5f, 2.5f);
+	SetSupport(TEXT("CenterSupport"), TEXT("CenterSupportCollision"), 0.f, 5.f);
+	SetSupport(TEXT("RightSupport"), TEXT("RightSupportCollision"), 52.5f, 2.5f);
+	if (UBoxComponent* Deck = FindObject<UBoxComponent>(this, TEXT("UpperDeckCollision"))) Deck->SetRelativeLocation(FVector(0.f, 0.f, HeightCm - DeckThicknessCm));
+	if (UStaticMeshComponent* Deck = FindObject<UStaticMeshComponent>(this, TEXT("UpperDeck"))) Deck->SetRelativeLocation(FVector(0.f, 0.f, HeightCm - DeckThicknessCm));
+	CargoVisual->SetRelativeLocation(FVector(0.f, 0.f, 57.f));
+	CargoCollision->SetRelativeLocation(FVector(0.f, 0.f, 57.f));
 	CargoVisual->SetVisibility(bHasCargo);
 	CargoCollision->SetCollisionEnabled(bHasCargo ? ECollisionEnabled::QueryAndPhysics : ECollisionEnabled::NoCollision);
 	CollisionShapes.Remove(CargoCollision);

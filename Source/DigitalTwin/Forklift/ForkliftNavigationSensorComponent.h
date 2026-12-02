@@ -24,6 +24,8 @@ struct FLidarRaySample
 	UPROPERTY() FVector LocalNormal = FVector::ZeroVector;
 	UPROPERTY() bool bValid = false;
 	UPROPERTY() ELidarReturnKind ReturnKind = ELidarReturnKind::NoReturn;
+	// Identity is diagnostic only; the return remains an obstacle for SLAM and avoidance.
+	UPROPERTY(Transient) TWeakObjectPtr<AActor> HitActor;
 };
 
 /** One complete 360-degree rotating sweep, deskewed to its end pose. */

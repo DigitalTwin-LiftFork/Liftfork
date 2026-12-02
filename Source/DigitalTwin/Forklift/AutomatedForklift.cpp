@@ -1,5 +1,6 @@
 #include "Forklift/AutomatedForklift.h"
 #include "Forklift/ForkliftTransportComponent.h"
+#include "Forklift/ForkliftPlayerController.h"
 #include "Forklift/Pallet.h"
 #include "Forklift/WoodPallet.h"
 #include "Forklift/ForkliftNavigationSensorComponent.h"
@@ -618,6 +619,8 @@ void AAutomatedForklift::SetupPlayerInputComponent(UInputComponent* Input)
 	Input->BindKey(EKeys::V, IE_Pressed, this, &AAutomatedForklift::TogglePalletSensorDisplay);
 	Input->BindKey(EKeys::N, IE_Pressed, this, &AAutomatedForklift::TogglePalletSensorCapture);
 	Input->BindKey(EKeys::O, IE_Pressed, this, &AAutomatedForklift::ToggleVisionDebugView);
+	Input->BindKey(EKeys::Zero, IE_Pressed, this, &AAutomatedForklift::ToggleStatusHud);
+	Input->BindKey(EKeys::Tab, IE_Pressed, this, &AAutomatedForklift::ToggleSelectionMapInput);
 
 	Input->BindKey(EKeys::U, IE_Pressed, this, &AAutomatedForklift::ToggleDepthDebugView);
 	Input->BindKey(EKeys::One, IE_Pressed, this, &AAutomatedForklift::LogSceneLightingAudit);
@@ -690,6 +693,10 @@ void AAutomatedForklift::ToggleCollisionDebug()
 	if (GEngine) GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 2.f, bCollisionDebugVisible ? FColor::Green : FColor::Silver,
 		bCollisionDebugVisible ? TEXT("Forklift collision debug: ON") : TEXT("Forklift collision debug: OFF"));
 }
+int32 AAutomatedForklift::GetPalletSensorDisplayMode() const { return PalletSensorDisplayMode; }
+bool AAutomatedForklift::IsStatusHudVisible() const { return bStatusHudVisible; }
+FString AAutomatedForklift::GetLastRgbCaptureSettings() const { return LastRgbCaptureSettings; }
+
 void AAutomatedForklift::TogglePalletSensorDisplay()
 {
 	// V owns one paired RGB+Depth preview.  A merge left a second 0/1/2 mode
@@ -863,6 +870,15 @@ void AAutomatedForklift::ToggleDetailedSensorDiagnostics()
 	bDetailedSensorDiagnostics = !bDetailedSensorDiagnostics;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_VISION] J detailed HUD=%d"), bDetailedSensorDiagnostics);
 }
+void AAutomatedForklift::ToggleStatusHud()
+{
+	bStatusHudVisible = !bStatusHudVisible;
+	UE_LOG(LogTemp, Warning, TEXT("[R16HD_HUD] 0 status HUD=%s (sensor capture/control unchanged)"), bStatusHudVisible ? TEXT("visible") : TEXT("hidden"));
+}
+void AAutomatedForklift::ToggleSelectionMapInput()
+{
+	if (AForkliftPlayerController* PC = Cast<AForkliftPlayerController>(GetController())) PC->ToggleSelectionMap();
+}
 void AAutomatedForklift::ToggleAutoApproachStraightDiagnostic()
 {
 	bAutoApproachStraightDiagnostic = !bAutoApproachStraightDiagnostic;
@@ -899,7 +915,7 @@ void AAutomatedForklift::ToggleSlamMapDebug()
 
 void AAutomatedForklift::CameraYaw(float V) { if (bCameraOrbiting && !FMath::IsNearlyZero(V)) { CameraYawDeg += V * 2.f; CameraBoom->SetRelativeRotation(FRotator(CameraPitchDeg, CameraYawDeg, 0.f)); } }
 void AAutomatedForklift::CameraPitch(float V) { if (bCameraOrbiting && !FMath::IsNearlyZero(V)) { CameraPitchDeg = FMath::Clamp(CameraPitchDeg + V * 2.f, CameraMinPitchDeg, CameraMaxPitchDeg); CameraBoom->SetRelativeRotation(FRotator(CameraPitchDeg, CameraYawDeg, 0.f)); } }
-void AAutomatedForklift::CameraZoom(float V) { if (!FMath::IsNearlyZero(V)) { CameraDistanceCm = FMath::Clamp(CameraDistanceCm - V * CameraZoomStepCm, CameraMinDistanceCm, CameraMaxDistanceCm); CameraBoom->TargetArmLength = CameraDistanceCm; } }
+void AAutomatedForklift::CameraZoom(float V) { if (!FMath::IsNearlyZero(V)) { if (AForkliftPlayerController* PC = Cast<AForkliftPlayerController>(GetController()); PC && PC->ZoomSelectionMap(V)) return; CameraDistanceCm = FMath::Clamp(CameraDistanceCm - V * CameraZoomStepCm, CameraMinDistanceCm, CameraMaxDistanceCm); CameraBoom->TargetArmLength = CameraDistanceCm; } }
 
 bool AAutomatedForklift::IsMovementDeeperIntoInitialOverlap(const FHitResult& Hit, const FVector& WorldDelta) const
 {
@@ -1880,7 +1896,7 @@ void AAutomatedForklift::ApplyKinematicForkControls(float Dt)
 {
 
 	const bool bAuto = IsAutoPickupMotionActive();
-	LastAppliedLiftInput = bAuto ? AutoLiftInput : (RackHeightTarget.IsSet() ? RackHeightCommand : LiftInput);
+	LastAppliedLiftInput = bAuto ? AutoLiftInput : (bNavigationPickupLowering ? NavigationPickupLiftCommand : (RackHeightTarget.IsSet() ? RackHeightCommand : LiftInput));
 	LastAppliedReachInput = bAuto ? AutoReachInput : ReachInput;
 	LastAppliedSideShiftInput = bAuto ? AutoSideShiftInput : SideShiftInput;
 	if (bOverRatedCapacity || (bStabilityLimitActive && CurrentStabilityMarginCm <= 0.f))
@@ -1914,7 +1930,7 @@ FString AAutomatedForklift::AutoPickupStateToString(EAutoPickupState State)
 
 bool AAutomatedForklift::IsAutoPickupMotionActive() const
 {
-	return AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || AutoPickupState == EAutoPickupState::Inserting || AutoPickupState == EAutoPickupState::Lifting;
+	return AutoPickupState == EAutoPickupState::Detecting || AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || AutoPickupState == EAutoPickupState::Inserting || AutoPickupState == EAutoPickupState::Lifting;
 }
 
 float AAutomatedForklift::GetForkTipAheadOfSensorCm() const
@@ -1925,9 +1941,10 @@ float AAutomatedForklift::GetForkTipAheadOfSensorCm() const
 	return FVector::DotProduct((LeftTip + RightTip) * .5f - PalletSensorCapture->GetComponentLocation(), PalletSensorCapture->GetForwardVector());
 }
 
-bool AAutomatedForklift::ComputeAutoInsertionGeometry(const FOpeningDetection& Detection, float& OutForkTipToFrontCm, float& OutRemainingForkAdvanceCm, float& OutReachRemainingCm, float& OutChassisAdvanceCm, float& OutLateralErrorCm, float& OutLiftCorrectionCm) const
+bool AAutomatedForklift::ComputeAutoInsertionGeometry(const FOpeningDetection& Detection, float& OutForkTipToFrontCm, float& OutRemainingForkAdvanceCm, float& OutReachRemainingCm, float& OutChassisAdvanceCm, float& OutLateralErrorCm, float& OutLiftCorrectionCm, bool* OutHeightTargetValid) const
 {
 	OutForkTipToFrontCm = OutRemainingForkAdvanceCm = OutReachRemainingCm = OutChassisAdvanceCm = OutLateralErrorCm = OutLiftCorrectionCm = -BIG_NUMBER;
+	if (OutHeightTargetValid) *OutHeightTargetValid = false;
 	if (!Detection.bDepthValid || !ForkCarriage || !LeftForkCollision || !RightForkCollision) return false;
 	const FTransform ForkFrame = ForkCarriage->GetComponentTransform();
 	const auto ToFork = [&ForkFrame](const FVector& World) { return ForkFrame.InverseTransformPosition(World); };
@@ -1942,7 +1959,11 @@ bool AAutomatedForklift::ComputeAutoInsertionGeometry(const FOpeningDetection& D
 	// SceneDepth was already unprojected into this frame by
 	// UpdateDepthForOpeningDetection, so there is no camera-axis/reach-axis mix.
 	OutForkTipToFrontCm = Detection.OpeningCenterInForkCm.X - TipMid.X;
-	OutRemainingForkAdvanceCm = FMath::Max(0.f, OutForkTipToFrontCm + AutoRequiredInsertionCm);
+	// The Chaos support test requires deep overlap, not merely that the tips
+	// enter the front openings.  Keep all but 10cm of each real tine inside,
+	// even if an older level instance still serializes the prior shallow value.
+	const float VerifiedInsertionDepthCm = FMath::Max(AutoRequiredInsertionCm, Dimensions.ForkLengthCm - 10.f);
+	OutRemainingForkAdvanceCm = FMath::Max(0.f, OutForkTipToFrontCm + VerifiedInsertionDepthCm);
 	OutReachRemainingCm = FMath::Max(0.f, Dimensions.ReachTravelCm - ReachCm);
 	OutChassisAdvanceCm = FMath::Max(0.f, OutRemainingForkAdvanceCm - OutReachRemainingCm);
 	OutLateralErrorCm = Detection.OpeningCenterInForkCm.Y - TipMid.Y;
@@ -1951,7 +1972,9 @@ bool AAutomatedForklift::ComputeAutoInsertionGeometry(const FOpeningDetection& D
 	// This correction and the actuator range check below share the same
 	// carriage-local fork-top reference.  Do not mix the camera's local Z with
 	// the absolute lift stroke.
-	OutLiftCorrectionCm = TargetLift - LiftCm;
+	const bool bTargetValid = FMath::IsFinite(TargetLift) && TargetLift > -BIG_NUMBER * .5f;
+	if (OutHeightTargetValid) *OutHeightTargetValid = bTargetValid;
+	if (bTargetValid) OutLiftCorrectionCm = TargetLift - LiftCm;
 	return true;
 }
 
@@ -1970,8 +1993,38 @@ bool AAutomatedForklift::ComputeOpeningHeightAlignment(const FOpeningDetection& 
 	const FVector RightCenter = Detection.RightMeasuredOpeningHeightCm > 1.f ? Detection.RightOpeningCenterInForkCm : Detection.OpeningCenterInForkCm;
 	OutAllowedForkTopMinCm = FMath::Max(LeftCenter.Z - LeftHeight*.5f + AutoForkOpeningBottomClearanceCm + Dimensions.ForkThicknessCm, RightCenter.Z - RightHeight*.5f + AutoForkOpeningBottomClearanceCm + Dimensions.ForkThicknessCm);
 	OutAllowedForkTopMaxCm = FMath::Min(LeftCenter.Z + LeftHeight*.5f - AutoForkOpeningBottomClearanceCm, RightCenter.Z + RightHeight*.5f - AutoForkOpeningBottomClearanceCm);
-	const float DesiredForkTop = OutAllowedForkTopMinCm <= OutAllowedForkTopMaxCm ? (OutAllowedForkTopMinCm + OutAllowedForkTopMaxCm) * .5f : OutCurrentForkTopLocalCm;
-	OutTargetLiftStrokeCm = LiftCm + (DesiredForkTop - OutCurrentForkTopLocalCm);
+	if (OutAllowedForkTopMinCm > OutAllowedForkTopMaxCm) return true;
+
+	// The limits above already include the fork thickness and both requested
+	// vertical clearances.  Convert that *local fork-top* interval into the
+	// absolute lift-stroke interval, then intersect it with real actuator travel.
+	// Choosing the midpoint of the optical interval is actively harmful when the
+	// fork is already valid: it can demand a negative stroke just to centre it.
+	// RGB-D height carries sub-centimetre quantisation/noise.  A fork top within
+	// the controller's existing vertical tolerance is an acceptable physical
+	// fit, not a reason to command an impossible negative stroke.
+	const float DistanceToAllowedLocal = OutCurrentForkTopLocalCm < OutAllowedForkTopMinCm ? OutAllowedForkTopMinCm - OutCurrentForkTopLocalCm : (OutCurrentForkTopLocalCm > OutAllowedForkTopMaxCm ? OutCurrentForkTopLocalCm - OutAllowedForkTopMaxCm : 0.f);
+	if (DistanceToAllowedLocal <= AutoVerticalToleranceCm)
+	{
+		OutTargetLiftStrokeCm = LiftCm;
+		return true;
+	}
+
+	const float RequestedLiftMin = LiftCm + (OutAllowedForkTopMinCm - OutCurrentForkTopLocalCm);
+	const float RequestedLiftMax = LiftCm + (OutAllowedForkTopMaxCm - OutCurrentForkTopLocalCm);
+	const float ReachableLiftMin = FMath::Max(0.f, RequestedLiftMin);
+	const float ReachableLiftMax = FMath::Min(RequiredLiftStrokeCm, RequestedLiftMax);
+	if (ReachableLiftMin > ReachableLiftMax)
+	{
+		// Preserve the impossible result for the caller's explicit physical-range
+		// gate; never clamp to zero and pretend the opening is reachable.
+		OutTargetLiftStrokeCm = -BIG_NUMBER;
+		return true;
+	}
+
+	// Keep a currently valid height untouched.  Otherwise choose the nearest
+	// point of the real/interpreted intersection, not an arbitrary midpoint.
+	OutTargetLiftStrokeCm = FMath::Clamp(LiftCm, ReachableLiftMin, ReachableLiftMax);
 	return true;
 }
 
@@ -1983,6 +2036,34 @@ void AAutomatedForklift::UpdateLockedTargetWorldMeasurement(const FOpeningDetect
 	LockedTargetLeftWorld = ForkFrame.TransformPosition(Detection.LeftOpeningCenterInForkCm);
 	LockedTargetRightWorld = ForkFrame.TransformPosition(Detection.RightOpeningCenterInForkCm);
 	bLockedTargetWorldValid = true;
+	if (PalletSensorCapture)
+	{
+		const float ReprojectedSensorX = PalletSensorCapture->GetComponentTransform().InverseTransformPosition(LockedTargetFrontWorld).X;
+		UE_LOG(LogTemp, Log, TEXT("[R16HD_DEPTH_LOCK] sensorFrame=%d rawFrontZ=%.2fcm reprojectedSensorX=%.2fcm delta=%.2fcm ray=%.2fcm"), SensorFrameId, Detection.FrontOpticalDepthCm, ReprojectedSensorX, FMath::Abs(ReprojectedSensorX - Detection.FrontOpticalDepthCm), Detection.FrontRayDistanceCm);
+	}
+}
+
+bool AAutomatedForklift::BuildLockedTargetOdometryPrediction(FOpeningDetection& OutPrediction) const
+{
+	if (!bLockedTargetWorldValid || !ForkCarriage || !PalletSensorCapture || !LastTrackedOpeningDetection.bControlEligible || !GetWorld()) return false;
+	const float ObservationAge = GetWorld()->GetTimeSeconds() - LastTrackedOpeningTime;
+	if (ObservationAge < 0.f || ObservationAge > LockedTargetOdometryTimeoutSeconds) return false;
+
+	// The target stays in world space; only its representation moves with the
+	// forklift, lift carriage and side-shift.  This is odometry prediction, not
+	// a fake new observation: caller status/diagnostics retain the original age.
+	OutPrediction = LastTrackedOpeningDetection;
+	const FTransform ForkFrame = ForkCarriage->GetComponentTransform();
+	OutPrediction.OpeningCenterInForkCm = ForkFrame.InverseTransformPosition(LockedTargetFrontWorld);
+	OutPrediction.LeftOpeningCenterInForkCm = ForkFrame.InverseTransformPosition(LockedTargetLeftWorld);
+	OutPrediction.RightOpeningCenterInForkCm = ForkFrame.InverseTransformPosition(LockedTargetRightWorld);
+	OutPrediction.EstimatedLateralCm = OutPrediction.OpeningCenterInForkCm.Y;
+	const FVector TargetInSensor = PalletSensorCapture->GetComponentTransform().InverseTransformPosition(LockedTargetFrontWorld);
+	OutPrediction.EstimatedDistanceCm = TargetInSensor.X;
+	OutPrediction.FrontOpticalDepthCm = TargetInSensor.X;
+	OutPrediction.FrontRayDistanceCm = TargetInSensor.Size();
+	OutPrediction.bValid = OutPrediction.bDepthValid = OutPrediction.bControlEligible = TargetInSensor.X > 1.f;
+	return OutPrediction.bControlEligible;
 }
 
 void AAutomatedForklift::ClearAutomaticCommands()
@@ -1995,13 +2076,14 @@ void AAutomatedForklift::SetAutoPickupState(EAutoPickupState NewState, const FSt
 	AutoPickupState = NewState; AutoPickupStatus = Status; AutoPickupStateElapsed = 0.f;
 	if (NewState == EAutoPickupState::Aligning && PreviousState == EAutoPickupState::Detecting && OpeningDetection.bControlEligible)
 	{
-		++LockedTargetId;
+		if (LockedTargetId <= 0) ++LockedTargetId;
 		UpdateLockedTargetWorldMeasurement(OpeningDetection);
 		UE_LOG(LogTemp, Warning, TEXT("[R16HD_TARGET] id=%d locked frame=%d front=%s confidence=%.2f"), LockedTargetId, SensorFrameId, *LockedTargetFrontWorld.ToString(), OpeningDetection.Confidence);
 	}
 	if (NewState == EAutoPickupState::Aligning) { AlignmentStableFrames = 0; LastStableAlignmentVisionFrame = -1; }
 	if (NewState == EAutoPickupState::Approaching && GetWorld())
 	{
+		LastApproachDistanceLogSensorFrameId = -1;
 		AutoApproachStartLocation = GetActorLocation();
 		AutoApproachStartDistanceCm = OpeningDetection.EstimatedDistanceCm;
 		LastAutoApproachTravelCm = 0.f;
@@ -2015,8 +2097,8 @@ void AAutomatedForklift::SetAutoPickupState(EAutoPickupState NewState, const FSt
 		{
 			LastAutoForkTipRemainingCm = TipToFront;
 			AutoRequiredForkAdvanceCm = RemainingAdvance;
-			AutoChassisAdvanceNeededCm = ChassisAdvance;
-			AutoApproachRequiredTravelCm = ChassisAdvance;
+			AutoChassisAdvanceNeededCm = FMath::Max(0.f, TipToFront - AutoApproachForkTipClearanceCm);
+			AutoApproachRequiredTravelCm = AutoChassisAdvanceNeededCm;
 		}
 		else { AutoRequiredForkAdvanceCm = AutoChassisAdvanceNeededCm = AutoApproachRequiredTravelCm = -BIG_NUMBER; }
 		AutoApproachPlannedTravelCm = FMath::Max(0.f, AutoChassisAdvanceNeededCm);
@@ -2055,14 +2137,49 @@ void AAutomatedForklift::ToggleAutoPickup()
 	// If a fork is already inside or touching an object, later safety gates hold
 	// motion and report that condition rather than lowering blindly.
 	if (ReachCm > 3.f) UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_PICK] partial-reach restart: currentReach=%.1fcm; remaining insertion will be recomputed"), ReachCm);
+	const AForkliftPlayerController* PickupController = Cast<AForkliftPlayerController>(GetController());
+	AutoPickupSelectedPallet = PickupController ? PickupController->GetSelectedWorkTarget() : nullptr;
+	bPickupPrepositionLift = false;
+	if (AutoPickupSelectedPallet.IsValid() && LeftForkCollision && RightForkCollision)
+	{
+		// This is only a viewing-height estimate from the selected pallet's
+		// collision bounds. Actual openings and insertion clearance still require
+		// a fresh RGB-D pair after the camera has moved with the carriage.
+		FVector Center, Extent; AutoPickupSelectedPallet->GetActorBounds(true, Center, Extent);
+		const float ForkBottom = FMath::Min(LeftForkCollision->Bounds.GetBox().Min.Z, RightForkCollision->Bounds.GetBox().Min.Z);
+		const float Desired = LiftCm + Center.Z - Extent.Z + 2.f - ForkBottom;
+		if (!FMath::IsFinite(Desired) || Desired > RequiredLiftStrokeCm || Desired < -5.f)
+		{
+			CancelAutoPickup(TEXT("선택 파레트의 예비 촬영 높이가 리프트 범위 밖입니다"), true);
+			return;
+		}
+		// A small negative ground offset means the fork is already near the
+		// support, rather than an instruction to drive below the stroke.
+		PickupPrepositionLiftTarget = Desired < 0.f ? LiftCm : Desired;
+		bPickupPrepositionLift = FMath::Abs(PickupPrepositionLiftTarget - LiftCm) > 3.f;
+		PickupPrepositionLastLift = LiftCm;
+		PickupPrepositionLastProgressTime = GetWorld()->GetTimeSeconds();
+		UE_LOG(LogTemp, Warning, TEXT("[R16HD_PICKUP_PREHEIGHT] target=%s palletBottom=%.2f forkBottom=%.2f lift=%.2f targetLift=%.2f stroke=%.2f active=%d"), *GetNameSafe(AutoPickupSelectedPallet.Get()), Center.Z-Extent.Z, ForkBottom, LiftCm, PickupPrepositionLiftTarget, RequiredLiftStrokeCm, bPickupPrepositionLift);
+	}
+	const int32 ProcessedCaptureBeforeStart = LastProcessedSensorFrameId;
+	const int32 AnalysisSequenceBeforeStart = LastVisionFrameNumber;
 	++AutoPickupAttemptId;
+	bDetectionBackoutActive = bDetectionBackoutAttempted = false;
+	bDetectionBackoutReacquiringLockedTarget = false;
+	AutoPickupRecoveryBackoutAttempts = 0;
+	InitialOpeningSearchBackouts = 0; InitialSearchYawStartDeg = InitialSearchYawOffsetDeg = 0.f;
 	ClearAutomaticCommands();
 	LastAutoFailureReason.Reset(); LastAutoFailureSensorFrameId = -1; LastAutoFailureTime = -BIG_NUMBER;
 	bSavedLastValidVisionArtifact = bSavedFirstVisionFailureArtifact = false; LastSuccessfulVisionPixels.Reset();
 	LastTrackedOpeningDetection = FOpeningDetection(); LastTrackedOpeningTime = -BIG_NUMBER; LastTrackedActorLocation = FVector::ZeroVector; LastTrackedOpeningSeparationPx = 0.f; LockedTargetMissFrames = 0;
-	LockedTargetId = 0; LockedTargetFrontWorld = LockedTargetLeftWorld = LockedTargetRightWorld = FVector::ZeroVector; bLockedTargetWorldValid = false; bLastVisionPartialTargetEvidence = false; TrackingRecoveryStartTime = -BIG_NUMBER; bResumeAlignmentAfterTracking = false;
-	FilteredApproachLateralCm = PreviousApproachLateralCm = AutoApproachHeadingErrorRad = 0.f; LastAutoApproachTravelForHeadingCm = 0.f; LastAutoYawDeltaDeg = AutoApproachAccumulatedYawDeg = 0.f; bApproachSteeringInDeadband = false; LastStableOpeningVisionFrame = LastStableAlignmentVisionFrame = -1; InvalidHeightRangeVisionFrames = 0; LastVisionTotalMs = LastVisionMaxMs = 0.f;
+	LockedTargetId = 0; LockedTargetFrontWorld = LockedTargetLeftWorld = LockedTargetRightWorld = FVector::ZeroVector; bLockedTargetWorldValid = false; bLastVisionPartialTargetEvidence = false; TrackingRecoveryStartTime = -BIG_NUMBER; TrackingRecoveryAccumulatedSeconds = 0.f; TrackingRecoveryStableFrames = 0; TrackingRecoveryLastAnalysisFrame = -1; TrackingRecoveryRecentObservations = 0; bResumeAlignmentAfterTracking = false;
+	FilteredApproachLateralCm = PreviousApproachLateralCm = AutoApproachHeadingErrorRad = 0.f; LastAutoApproachTravelForHeadingCm = 0.f; LastAutoYawDeltaDeg = AutoApproachAccumulatedYawDeg = 0.f; bApproachSteeringInDeadband = false; LastStableOpeningVisionFrame = LastStableAlignmentVisionFrame = LastHeightDecisionSensorFrameId = -1; InvalidHeightRangeVisionFrames = 0; LastVisionTotalMs = LastVisionMaxMs = 0.f;
 	OpeningStableFrames = AlignmentStableFrames = 0; LastVisionCandidateCount = -1; LastVisionFrameNumber = 0; LastProcessedSensorFrameId = -1; LastVisionSuccessSensorFrameId = FirstVisionFailureAfterSuccessSensorFrameId = -1; LastVisionProcessTime = -BIG_NUMBER; bLastVisionReadSucceeded = bLastVisionHadValidPair = false; LastPixelReadStatus = TEXT("카메라 프레임 대기"); LastAlignmentLateralErrorCm = LastAlignmentLiftCorrectionCm = LastMeasuredOpeningBottomCm = LastMeasuredOpeningTopCm = LastAllowedForkTopMinCm = LastAllowedForkTopMaxCm = LastForkTopLocalCm = LastHeightTargetLiftCm = LastAutoInsertionTravelCm = LastAutoApproachTravelCm = LastAutoCameraDistanceCm = LastAutoForkTipRemainingCm = AutoApproachRequiredTravelCm = AutoApproachPlannedTravelCm = AutoApproachTravelBudgetCm = AutoRequiredForkAdvanceCm = AutoChassisAdvanceNeededCm = AutoReachTargetCm = AutoInsertionStartReachCm = LastPhysicalPalletRiseCm = AutoRequiredForwardTravelCm = AutoMaximumForwardTravelCm = -BIG_NUMBER; bPreApproachHeightAlignment = false; AutoApproachReplanCount = 0; bLastAutoDriveBlocked = bLastAutoApproachBlocked = bLastPhysicalPalletContact = false;
+	// A button press starts a new operation, not a new sensor stream.  Never
+	// reprocess the same capture or renumber analysis frames as a result.
+	LastProcessedSensorFrameId = ProcessedCaptureBeforeStart;
+	LastVisionFrameNumber = AnalysisSequenceBeforeStart;
+	UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] start attempt=%d capture=%d analysis=%d time=%.3f target=%s"), AutoPickupAttemptId, LastProcessedSensorFrameId, LastVisionFrameNumber, GetWorld() ? GetWorld()->GetTimeSeconds() : 0.f, *GetNameSafe(AutoPickupSelectedPallet.Get()));
 	SetAutoPickupState(EAutoPickupState::Detecting, TEXT("시작 버튼 입력됨 — 안정적인 삽입구 쌍 영상 대기 중"));
 }
 
@@ -2087,7 +2204,8 @@ void AAutomatedForklift::GetAutoPickupDiagnosticLines(TArray<FString>& OutLines)
 	OutLines.Add(LastRgbReadStatistics);
 	OutLines.Add(FString::Printf(TEXT("Depth: %s / frame %d / 유효픽셀 %d / 범위 %s..%s / %s"), bDepthFrameValid ? TEXT("수신됨") : TEXT("미수신"), DepthFrameId, DepthValidPixelCount, *ValueText(DepthObservedMinimumCm,TEXT("cm")), *ValueText(DepthObservedMaximumCm,TEXT("cm")), *LastDepthReadStatus));
 	OutLines.Add(FString::Printf(TEXT("탐색: 16x16 색상 영역 병합 / 원본 2px 정밀 / 후보 ROI 시작 %s"), LastVisionSearchStartY >= 0 ? *FString::FromInt(LastVisionSearchStartY * 2) : TEXT("미측정")));
-	OutLines.Add(FString::Printf(TEXT("인식: 후보 %s / 쌍 %s / 신뢰도 %s / 안정 %d/3"), LastVisionCandidateCount >= 0 ? *FString::FromInt(LastVisionCandidateCount) : TEXT("미측정"), bLastVisionHadValidPair ? TEXT("유효") : TEXT("없음"), OpeningDetection.TimestampSeconds > -BIG_NUMBER * .5f ? *FString::Printf(TEXT("%.2f"), OpeningDetection.Confidence) : TEXT("미측정"), OpeningStableFrames));
+	const bool bCurrentDisplayObservation = OpeningDetection.bValid && OpeningDetection.bControlEligible && OpeningDetection.TimestampSeconds > -BIG_NUMBER*.5f && Now-OpeningDetection.TimestampSeconds <= VisionMaximumFrameAgeSeconds;
+	OutLines.Add(FString::Printf(TEXT("인식: 후보 %s / 현재 쌍 %s / 신뢰도 %s / 최초 잠금 %d/3%s"), LastVisionCandidateCount >= 0 ? *FString::FromInt(LastVisionCandidateCount) : TEXT("미측정"), bCurrentDisplayObservation ? TEXT("유효") : TEXT("없음/보류"), bCurrentDisplayObservation ? *FString::Printf(TEXT("%.2f"), OpeningDetection.Confidence) : TEXT("미측정"), OpeningStableFrames, AutoPickupState == EAutoPickupState::Failed ? TEXT(" / 작업 실패 후 화면 관측") : TEXT("")));
 	OutLines.Add(FString::Printf(TEXT("Gates: RGB pair=%s | depth/front=%s | control=%s | tracked=%s | height range=%s | motion=%s"), bLastVisionHadValidPair ? TEXT("valid") : TEXT("missing"), OpeningDetection.bDepthValid ? TEXT("measured") : TEXT("missing"), OpeningDetection.bControlEligible ? TEXT("eligible") : TEXT("held"), LastTrackedOpeningDetection.bValid ? TEXT("locked") : TEXT("none"), LastAllowedForkTopMinCm <= LastAllowedForkTopMaxCm ? TEXT("feasible") : TEXT("re-measure"), IsAutoPickupMotionActive() ? TEXT("permitted") : TEXT("held")));
 	OutLines.Add(FString::Printf(TEXT("Target: id=%d | tracking=%s | current=%s | last-observation=%s"), LockedTargetId, bLastVisionPartialTargetEvidence ? TEXT("partial/reacquire") : (LastTrackedOpeningDetection.bValid ? TEXT("locked") : TEXT("none")), OpeningDetection.bControlEligible ? TEXT("RGB-D") : TEXT("not usable"), *AgeText(LastTrackedOpeningTime)));
 	OutLines.Add(FString::Printf(TEXT("Depth pixels: valid=%d invalid=%d below=%d above=%d"), DepthValidPixelCount, DepthInvalidPixelCount, DepthBelowRangePixelCount, DepthAboveRangePixelCount));
@@ -2269,6 +2387,12 @@ void AAutomatedForklift::SaveVisionTransitionArtifacts(const TArray<FColor>& Pix
 	SavePpm(TEXT("source"), PalletSensorWidthPx, PalletSensorHeightPx, Pixels);
 	if (LatestDepthCm.Num() == PalletSensorWidthPx * PalletSensorHeightPx)
 	{
+		// Preserve raw centimetre floats as well as the display-only image so the
+		// exact capture can be inspected without reversing visual normalization.
+		TArray<uint8> RawDepth;
+		RawDepth.SetNumUninitialized(LatestDepthCm.Num() * sizeof(float));
+		FMemory::Memcpy(RawDepth.GetData(), LatestDepthCm.GetData(), RawDepth.Num());
+		FFileHelper::SaveArrayToFile(RawDepth, *FPaths::Combine(Root, Prefix + TEXT("_depth_float32_cm.bin")));
 		TArray<FColor> DepthImage; DepthImage.SetNumUninitialized(LatestDepthCm.Num());
 		for (int32 Index=0; Index<LatestDepthCm.Num(); ++Index) { const float D=LatestDepthCm[Index]; const bool bValid=FMath::IsFinite(D)&&D>=DepthMinimumCm&&D<=DepthMaximumCm; const uint8 V=bValid?static_cast<uint8>(255.f*FMath::Clamp((D-DepthMinimumCm)/FMath::Max(1.f,DepthMaximumCm-DepthMinimumCm),0.f,1.f)):0; DepthImage[Index]=bValid?FColor(V,V,V):FColor(120,0,180); }
 		SavePpm(TEXT("scene_depth"), PalletSensorWidthPx, PalletSensorHeightPx, DepthImage);
@@ -2292,7 +2416,7 @@ void AAutomatedForklift::SaveVisionTransitionArtifacts(const TArray<FColor>& Pix
 		for (int32 Index=0; Index<Coarse.Num(); ++Index) { const int32 Label=VisionCoarseLabels[Index]; Coarse[Index] = Label < 0 ? FColor::Black : FLinearColor::MakeFromHSV8(static_cast<uint8>((Label*67)%255), 200, 255).ToFColor(false); }
 		SavePpm(TEXT("coarse_regions"), VisionCoarseColumns, VisionCoarseRows, Coarse);
 	}
-	FString Metadata = FString::Printf(TEXT("frame=%d valid=%d state=%s\nreason=%s\n"), LastVisionFrameNumber, bValidFrame, *AutoPickupStateToString(AutoPickupState), *LastVisionFailureReason);
+	FString Metadata = FString::Printf(TEXT("analysis_frame=%d\nrgb_capture=%d\ndepth_capture=%d\ndepth_frame=%d\nvalid=%d\nstate=%s\nreason=%s\ndepth_encoding=float32 native endian cm %dx%d\n"), LastVisionFrameNumber, LastProcessedSensorFrameId, DepthCaptureId, DepthFrameId, bValidFrame, *AutoPickupStateToString(AutoPickupState), *LastVisionFailureReason, PalletSensorWidthPx, PalletSensorHeightPx);
 	for (const FString& Line : VisionPairDiagnostics) Metadata += Line + TEXT("\n");
 	Metadata += TEXT("subdivision diagnostics:\n");
 	for (const FString& Line : VisionSubdivisionDiagnostics) Metadata += Line + TEXT("\n");
@@ -2534,15 +2658,15 @@ void AAutomatedForklift::ProcessOpeningVision()
 	for(int32 Seed=0;Seed<Cells.Num();++Seed)if(Cells[Seed].Label<0){FRegion R;R.Label=Regions.Num();R.B=FIntRect(CW,CH,0,0);Queue.Reset();Queue.Add(Seed);Cells[Seed].Label=R.Label;for(int32 I=0;I<Queue.Num();++I){const int32 P=Queue[I],X=P%CW,Y=P/CW;const FCell&Cur=Cells[P];++R.Count;R.C+=Cur.C;R.L+=Cur.L;R.T+=Cur.V;R.B.Min.X=FMath::Min(R.B.Min.X,X);R.B.Min.Y=FMath::Min(R.B.Min.Y,Y);R.B.Max.X=FMath::Max(R.B.Max.X,X+1);R.B.Max.Y=FMath::Max(R.B.Max.Y,Y+1);for(const FIntPoint D:{FIntPoint(-1,0),FIntPoint(1,0),FIntPoint(0,-1),FIntPoint(0,1)}){const int32 NX=X+D.X,NY=Y+D.Y;if(NX<0||NX>=CW||NY<0||NY>=CH)continue;FCell&Next=Cells[NY*CW+NX];if(Next.Label<0&&Similar(Cur.C,Cur.L,Next.C,Next.L,VisionCoarseColorDistance,VisionCoarseBrightnessDistance)){Next.Label=R.Label;Queue.Add(NY*CW+NX);}}}R.C/=FMath::Max(1,R.Count);R.L/=FMath::Max(1,R.Count);R.T/=FMath::Max(1,R.Count);Regions.Add(R);}for(int32 I=0;I<Cells.Num();++I)VisionCoarseLabels[I]=Cells[I].Label;
 	// Selective-Search style bottom-up proposals: retain every merge level,
 	// scoring colour, luminance, texture, size and spatial adjacency.
-	TArray<FRegion> CandidateRegions=Regions; TSet<uint64> UsedMergePairs;
-	for(int32 Pass=0;Pass<32;++Pass){int32 BA=INDEX_NONE,BB=INDEX_NONE;uint64 BestKey=0;float BestMerge=0.f;for(int32 A=0;A<Regions.Num();++A)for(int32 B=A+1;B<Regions.Num();++B){const uint64 Key=(static_cast<uint64>(A)<<32)|static_cast<uint32>(B);if(UsedMergePairs.Contains(Key))continue;const FRegion&AReg=Regions[A],&BReg=Regions[B];const bool Adjacent=!(AReg.B.Max.X<BReg.B.Min.X-1||BReg.B.Max.X<AReg.B.Min.X-1||AReg.B.Max.Y<BReg.B.Min.Y-1||BReg.B.Max.Y<AReg.B.Min.Y-1);if(!Adjacent)continue;const float Colour=1.f-FMath::Clamp(FVector::Dist(AReg.C,BReg.C)/VisionCoarseColorDistance,0.f,1.f),Light=1.f-FMath::Clamp(FMath::Abs(AReg.L-BReg.L)/VisionCoarseBrightnessDistance,0.f,1.f),Texture=1.f-FMath::Clamp(FMath::Abs(AReg.T-BReg.T)/.20f,0.f,1.f),Size=FMath::Min(AReg.Count,BReg.Count)/static_cast<float>(FMath::Max(AReg.Count,BReg.Count));const float Score=(Colour+Light+Texture+Size)*.25f;if(Score>BestMerge){BestMerge=Score;BA=A;BB=B;BestKey=Key;}}if(BA==INDEX_NONE||BestMerge<.58f)break;UsedMergePairs.Add(BestKey);const FRegion&AReg=Regions[BA],&BReg=Regions[BB];FRegion M;M.Label=CandidateRegions.Num();M.Count=AReg.Count+BReg.Count;M.C=(AReg.C*AReg.Count+BReg.C*BReg.Count)/M.Count;M.L=(AReg.L*AReg.Count+BReg.L*BReg.Count)/M.Count;M.T=(AReg.T*AReg.Count+BReg.T*BReg.Count)/M.Count;M.B=FIntRect(FMath::Min(AReg.B.Min.X,BReg.B.Min.X),FMath::Min(AReg.B.Min.Y,BReg.B.Min.Y),FMath::Max(AReg.B.Max.X,BReg.B.Max.X),FMath::Max(AReg.B.Max.Y,BReg.B.Max.Y));Regions.Add(M);CandidateRegions.Add(M);VisionPairDiagnostics.Add(FString::Printf(TEXT("merge proposal %d: score %.2f, %d cells"),M.Label,BestMerge,M.Count));}
+	TArray<FRegion> CandidateRegions=Regions; TSet<uint64> UsedMergePairs; TArray<bool> ActiveRegions; ActiveRegions.Init(true, Regions.Num());
+	for(int32 Pass=0;Pass<32;++Pass){int32 BA=INDEX_NONE,BB=INDEX_NONE;uint64 BestKey=0;float BestMerge=0.f;for(int32 A=0;A<Regions.Num();++A)for(int32 B=A+1;B<Regions.Num();++B){if(!ActiveRegions[A]||!ActiveRegions[B])continue;const uint64 Key=(static_cast<uint64>(A)<<32)|static_cast<uint32>(B);if(UsedMergePairs.Contains(Key))continue;const FRegion&AReg=Regions[A],&BReg=Regions[B];const bool Adjacent=!(AReg.B.Max.X<BReg.B.Min.X-1||BReg.B.Max.X<AReg.B.Min.X-1||AReg.B.Max.Y<BReg.B.Min.Y-1||BReg.B.Max.Y<AReg.B.Min.Y-1);if(!Adjacent)continue;const float Colour=1.f-FMath::Clamp(FVector::Dist(AReg.C,BReg.C)/VisionCoarseColorDistance,0.f,1.f),Light=1.f-FMath::Clamp(FMath::Abs(AReg.L-BReg.L)/VisionCoarseBrightnessDistance,0.f,1.f),Texture=1.f-FMath::Clamp(FMath::Abs(AReg.T-BReg.T)/.20f,0.f,1.f),Size=FMath::Min(AReg.Count,BReg.Count)/static_cast<float>(FMath::Max(AReg.Count,BReg.Count));const float Score=(Colour+Light+Texture+Size)*.25f;if(Score>BestMerge){BestMerge=Score;BA=A;BB=B;BestKey=Key;}}if(BA==INDEX_NONE||BestMerge<.58f)break;UsedMergePairs.Add(BestKey);const FRegion&AReg=Regions[BA],&BReg=Regions[BB];FRegion M;M.Label=CandidateRegions.Num();M.Count=AReg.Count+BReg.Count;M.C=(AReg.C*AReg.Count+BReg.C*BReg.Count)/M.Count;M.L=(AReg.L*AReg.Count+BReg.L*BReg.Count)/M.Count;M.T=(AReg.T*AReg.Count+BReg.T*BReg.Count)/M.Count;M.B=FIntRect(FMath::Min(AReg.B.Min.X,BReg.B.Min.X),FMath::Min(AReg.B.Min.Y,BReg.B.Min.Y),FMath::Max(AReg.B.Max.X,BReg.B.Max.X),FMath::Max(AReg.B.Max.Y,BReg.B.Max.Y));ActiveRegions[BA]=false;ActiveRegions[BB]=false;Regions.Add(M);ActiveRegions.Add(true);CandidateRegions.Add(M);VisionPairDiagnostics.Add(FString::Printf(TEXT("merge proposal %d: score %.2f, %d cells"),M.Label,BestMerge,M.Count));}
 	LastVisionCoarseMs = static_cast<float>((FPlatformTime::Seconds()-CoarseStartSeconds)*1000.0);
 	// Once a pair has been locked, preserve a *search* region around the last
 	// observed pair.  This uses only previous image measurements; it is not a
 	// synthetic detection and all opening boundaries below are still re-read
 	// from the current source pixels.  The ROI expands after misses so a close
 	// pallet cannot be rejected merely because a coarse cell clipped its edge.
-	if ((AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning) && LastTrackedOpeningDetection.bValid)
+	if ((AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || (AutoPickupState == EAutoPickupState::Detecting && bDetectionBackoutReacquiringLockedTarget)) && LastTrackedOpeningDetection.bValid)
 	{
 		FVector2D Centre = (LastTrackedOpeningDetection.LeftCenter + LastTrackedOpeningDetection.RightCenter) * .5f;
 		FVector2D Extent = LastTrackedOpeningDetection.LeftExtent + LastTrackedOpeningDetection.RightExtent;
@@ -2572,16 +2696,44 @@ void AAutomatedForklift::ProcessOpeningVision()
 		// Do not average the opening interiors, floor or rear background into the
 		// tracked body's representative colour.  Sample only just outside the
 		// previously measured opening edges in this *current* RGB frame.
-		for (const FVector2D& OpeningCenter : {LastTrackedOpeningDetection.LeftCenter, LastTrackedOpeningDetection.RightCenter})
+		struct FTrackedColourSample { FVector Feature; float Brightness; };
+		TArray<FTrackedColourSample> RimSamples;
+		for (int32 OpeningIndex = 0; OpeningIndex < 2; ++OpeningIndex)
 		{
-			const FVector2D OpeningExtent = OpeningCenter == LastTrackedOpeningDetection.LeftCenter ? LastTrackedOpeningDetection.LeftExtent : LastTrackedOpeningDetection.RightExtent;
+			FVector2D OpeningCenter = OpeningIndex == 0 ? LastTrackedOpeningDetection.LeftCenter : LastTrackedOpeningDetection.RightCenter;
+			FVector2D OpeningExtent = OpeningIndex == 0 ? LastTrackedOpeningDetection.LeftExtent : LastTrackedOpeningDetection.RightExtent;
+			if (bLockedTargetWorldValid && bDepthAvailable)
+			{
+				const FVector WorldPoint = OpeningIndex == 0 ? LockedTargetLeftWorld : LockedTargetRightWorld;
+				const FVector LocalPoint = DepthFrameCameraTransform.InverseTransformPosition(WorldPoint);
+				if (LocalPoint.X > DepthMinimumCm)
+				{
+					const float Focal = W / (2.f * FMath::Tan(FMath::DegreesToRadians(PalletSensorFieldOfViewDeg * .5f)));
+					OpeningCenter = FVector2D(W * .5f + LocalPoint.Y * Focal / LocalPoint.X, H * .5f - LocalPoint.Z * Focal / LocalPoint.X);
+					OpeningExtent *= FMath::Clamp(LastTrackedOpeningDetection.FrontOpticalDepthCm / LocalPoint.X, .45f, 3.5f);
+				}
+			}
+			const FVector TargetLocal = DepthFrameCameraTransform.InverseTransformPosition(OpeningIndex == 0 ? LockedTargetLeftWorld : LockedTargetRightWorld);
 			for (int32 Row=-2; Row<=2; ++Row) for (int32 Side : {-1, 1})
 			{
 				const int32 PX=FMath::Clamp(FMath::RoundToInt(OpeningCenter.X+Side*(OpeningExtent.X+6.f)),MinPX,MaxPX-1), PY=FMath::Clamp(FMath::RoundToInt(OpeningCenter.Y+Row*OpeningExtent.Y*.35f),MinPY,MaxPY-1);
-				Tracking.C += Feature(Pixels[PY*W+PX]); Tracking.L += Bright(Pixels[PY*W+PX]); ++Tracking.Count;
+				const float D = bDepthAvailable ? LatestDepthCm[PY*W+PX] : -1.f;
+				if (bLockedTargetWorldValid && (!FMath::IsFinite(D) || TargetLocal.X <= DepthMinimumCm || FMath::Abs(D-TargetLocal.X) > FMath::Max(8.f, TargetLocal.X*.04f))) continue;
+				RimSamples.Add({Feature(Pixels[PY*W+PX]), Bright(Pixels[PY*W+PX])});
 			}
 		}
-		Tracking.C /= FMath::Max(1, Tracking.Count); Tracking.L /= FMath::Max(1, Tracking.Count); CandidateRegions.Add(Tracking);
+		// Use current front-plane samples only. Averaging a few background or
+		// fork pixels into the representative colour can merge a whole opening
+		// after even a sub-pixel change in camera position.
+		if (RimSamples.Num() >= 6)
+		{
+			RimSamples.Sort([](const FTrackedColourSample& A, const FTrackedColourSample& B) { return A.Brightness < B.Brightness; });
+			Tracking.C = RimSamples[RimSamples.Num()/2].Feature;
+			Tracking.L = RimSamples[RimSamples.Num()/2].Brightness;
+			Tracking.Count = RimSamples.Num();
+			CandidateRegions.Add(Tracking);
+		}
+		else VisionPairDiagnostics.Add(FString::Printf(TEXT("tracked rim samples insufficient: %d"), RimSamples.Num()));
 		VisionPairDiagnostics.Add(FString::Printf(TEXT("tracked ROI: %dx%d px, miss %d"), MaxPX-MinPX, MaxPY-MinPY, LockedTargetMissFrames));
 	}
 	// A full-resolution body/opening pass is expensive.  During tracking, execute
@@ -2591,9 +2743,25 @@ void AAutomatedForklift::ProcessOpeningVision()
 	for (const FRegion& Candidate : CandidateRegions) if (Candidate.Label < 0 && Candidate.Count >= 2) FineCandidates.Add(Candidate);
 	const bool bHaveTrackedRoi = FineCandidates.Num() > 0;
 	const bool bDoGlobalFallback = !bHaveTrackedRoi || LockedTargetMissFrames > 0 || (SensorFrameId % 5) == 0;
-	for (const FRegion& Candidate : CandidateRegions)
+	TArray<FRegion> GlobalRegions;
+	if (bDoGlobalFallback) for (const FRegion& Candidate : CandidateRegions) if (Candidate.Label >= 0 && Candidate.Count >= 2) GlobalRegions.Add(Candidate);
+	// Coarse labels are generated in raster order, so taking the first ten
+	// repeatedly can spend the entire budget on ceiling/background while the
+	// selected target is in the middle of the image. Keep this order stable for
+	// identical frames and favour ROIs near the optical centre.
+	GlobalRegions.StableSort([CW,CH](const FRegion& A, const FRegion& B)
 	{
-		if (!bDoGlobalFallback || Candidate.Label < 0 || Candidate.Count < 2 || FineCandidates.Num() >= VisionMaximumFineRegions) continue;
+		const auto Rank = [CW,CH](const FRegion& R)
+		{
+			const float X = .5f * (R.B.Min.X + R.B.Max.X) / FMath::Max(1, CW);
+			const float Y = .5f * (R.B.Min.Y + R.B.Max.Y) / FMath::Max(1, CH);
+			return FMath::Square(X-.5f) + FMath::Square(Y-.5f);
+		};
+		return Rank(A) < Rank(B);
+	});
+	for (const FRegion& Candidate : GlobalRegions)
+	{
+		if (FineCandidates.Num() >= VisionMaximumFineRegions) break;
 		FineCandidates.Add(Candidate);
 	}
 	LastVisionCandidateCount = FineCandidates.Num();
@@ -2603,7 +2771,30 @@ void AAutomatedForklift::ProcessOpeningVision()
 		// RGB proposes the body.  Depth then removes only pixels that are clearly
 		// behind/in front of that surface, preventing similarly coloured floor or
 		// rear scene from being merged into the pallet body.
-		TArray<float> BodyDepths; if (bDepthAvailable) for(int32 Y=TY;Y<BY;++Y)for(int32 X=LX;X<RX;++X)if(Reg[Y*SW+X]){const float D=LatestDepthCm[(Y*Step)*W+X*Step];if(FMath::IsFinite(D)&&D>=DepthMinimumCm&&D<=DepthMaximumCm)BodyDepths.Add(D);} float BodyDepth=-1.f; if(BodyDepths.Num()>=12){BodyDepths.Sort();BodyDepth=BodyDepths[BodyDepths.Num()/2];int32 SurfaceSupport=0;for(const float D:BodyDepths)if(FMath::Abs(D-BodyDepth)<=VisionDepthBodyContinuityCm)++SurfaceSupport;const bool bRepresentativeSurface=SurfaceSupport*100>=BodyDepths.Num()*55;if(bRepresentativeSurface)for(int32 Y=TY;Y<BY;++Y)for(int32 X=LX;X<RX;++X)if(Reg[Y*SW+X]&&FMath::Abs(LatestDepthCm[(Y*Step)*W+X*Step]-BodyDepth)>VisionDepthBodyContinuityCm)Reg[Y*SW+X]=0;else { BodyDepth=-1.f; if(VisionPairDiagnostics.Num()<48)VisionPairDiagnostics.Add(FString::Printf(TEXT("region %d depth skipped: mixed surface support %d/%d"),R.Label,SurfaceSupport,BodyDepths.Num())); }}
+		TArray<float> BodyDepths;
+		if (bDepthAvailable) for (int32 Y=TY; Y<BY; ++Y) for (int32 X=LX; X<RX; ++X) if (Reg[Y*SW+X])
+		{
+			const float D=LatestDepthCm[(Y*Step)*W+X*Step];
+			if (FMath::IsFinite(D) && D>=DepthMinimumCm && D<=DepthMaximumCm) BodyDepths.Add(D);
+		}
+		float BodyDepth=-1.f;
+		if (BodyDepths.Num()>=12)
+		{
+			BodyDepths.Sort(); BodyDepth=BodyDepths[BodyDepths.Num()/2];
+			int32 SurfaceSupport=0;
+			for (const float D:BodyDepths) if (FMath::Abs(D-BodyDepth)<=VisionDepthBodyContinuityCm) ++SurfaceSupport;
+			const bool bRepresentativeSurface=SurfaceSupport*100>=BodyDepths.Num()*55;
+			if (bRepresentativeSurface)
+			{
+				for (int32 Y=TY;Y<BY;++Y) for (int32 X=LX;X<RX;++X)
+					if (Reg[Y*SW+X] && FMath::Abs(LatestDepthCm[(Y*Step)*W+X*Step]-BodyDepth)>VisionDepthBodyContinuityCm) Reg[Y*SW+X]=0;
+			}
+			else
+			{
+				BodyDepth=-1.f;
+				if (VisionPairDiagnostics.Num()<48) VisionPairDiagnostics.Add(FString::Printf(TEXT("region %d depth skipped: mixed surface support %d/%d"),R.Label,SurfaceSupport,BodyDepths.Num()));
+			}
+		}
 		// 2) Actual 2x2 refinement on original pixels, bounded by depth and budget.
 		const int32 SubdivisionStart = VisionSubdivisionCells.Num();
 		int32 LeafCount = 0, MaxDepthStops = 0, MinimumSizeStops = 0, UniformStops = 0, BudgetStops = 0, SplitCount = 0;
@@ -2682,15 +2873,16 @@ void AAutomatedForklift::ProcessOpeningVision()
 		bLastVisionPartialTargetEvidence = bHaveTrackedRoi && bDepthAvailable && UsableOpeningComponents > 0;
 		// Initial full-frame searching is not a tracker miss.  Only a lost trusted
 		// target expands the ROI and advances the reacquire failure counter.
-		if (LastTrackedOpeningDetection.bValid && (SensorFrameId % 3) == 0) ++LockedTargetMissFrames;
+		if (LastTrackedOpeningDetection.bValid) ++LockedTargetMissFrames;
 		else LockedTargetMissFrames = 0;
 		if (LastVisionSuccessSensorFrameId >= 0 && FirstVisionFailureAfterSuccessSensorFrameId < 0) FirstVisionFailureAfterSuccessSensorFrameId = SensorFrameId;
 		LastVisionFineMs = static_cast<float>((FPlatformTime::Seconds()-FineStartSeconds)*1000.0);
 		LastVisionTotalMs = static_cast<float>((FPlatformTime::Seconds()-VisionStartSeconds)*1000.0); LastVisionMaxMs = FMath::Max(LastVisionMaxMs, LastVisionTotalMs);
 		LastVisionStageStatus=FString::Printf(TEXT("fine regions=%d/%d; opening components=%d usable=%d pairs=%d; depth=%s"), FineCandidates.Num(), CandidateRegions.Num(), TotalOpeningComponents, UsableOpeningComponents, TestedOpeningPairs, bDepthAvailable?TEXT("available"):TEXT("unavailable"));
-		LastVisionFailureReason=FString::Printf(TEXT("No verified opening pair (%s; tracked target miss %d; full/coarse search retained)"), *LastVisionStageStatus, LockedTargetMissFrames);
-	if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(LastSuccessfulVisionPixels, true); SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
-		UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_VISION] target=locked frame=%d result=failed misses=%d lastAge=%.2fs reason=%s"), LastVisionFrameNumber, LockedTargetMissFrames, LastTrackedOpeningTime > -BIG_NUMBER*.5f ? GetWorld()->GetTimeSeconds()-LastTrackedOpeningTime : -1.f, *LastVisionFailureReason);
+		const TCHAR* FailureStage = !bDepthAvailable ? TEXT("depth-capture-unavailable") : (UsableOpeningComponents < 2 ? TEXT("opening-candidates-insufficient") : (TestedOpeningPairs == 0 ? TEXT("front-depth-rejected-before-pair") : TEXT("pair-geometry-rejected")));
+		LastVisionFailureReason=FString::Printf(TEXT("%s: %s; tracked target miss %d"), FailureStage, *LastVisionStageStatus, LockedTargetMissFrames);
+		if (bAutoNeedsAnalysis && !bPickupPrepositionLift && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
+		UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_VISION] target=%s frame=%d result=failed misses=%d lastAge=%.2fs reason=%s"), LockedTargetId > 0 ? TEXT("locked") : TEXT("searching"), LastVisionFrameNumber, LockedTargetMissFrames, LastTrackedOpeningTime > -BIG_NUMBER*.5f ? GetWorld()->GetTimeSeconds()-LastTrackedOpeningTime : -1.f, *LastVisionFailureReason);
 		return;
 	}
 	LastVisionFineMs = static_cast<float>((FPlatformTime::Seconds()-FineStartSeconds)*1000.0);
@@ -2699,7 +2891,11 @@ void AAutomatedForklift::ProcessOpeningVision()
 	const float Sep=BestRC.X-BestLC.X,Focal=W/(2.f*FMath::Tan(FMath::DegreesToRadians(PalletSensorFieldOfViewDeg*.5f)));OpeningDetection.bValid=true;OpeningDetection.Confidence=Best;OpeningDetection.TimestampSeconds=GetWorld()->GetTimeSeconds();bLastVisionHadValidPair=true;OpeningDetection.LeftCenter=BestLC;OpeningDetection.RightCenter=BestRC;OpeningDetection.LeftExtent=BestLE;OpeningDetection.RightExtent=BestRE;OpeningDetection.EstimatedDistanceCm=VisionKnownOpeningCenterSpacingCm*Focal/FMath::Max(1.f,Sep);OpeningDetection.MonocularDistanceCm=OpeningDetection.EstimatedDistanceCm;const float CenterX=(BestLC.X+BestRC.X)*.5f;OpeningDetection.EstimatedLateralCm=PalletSensorLateralOffsetFromCenterCm+(CenterX-W*.5f)*OpeningDetection.EstimatedDistanceCm/Focal;if (bDepthAvailable) UpdateDepthForOpeningDetection();
 	const float RgbDepthDifferenceCm = OpeningDetection.bDepthValid ? FMath::Abs(OpeningDetection.FrontOpticalDepthCm-OpeningDetection.MonocularDistanceCm) : BIG_NUMBER;
 	OpeningDetection.bControlEligible = OpeningDetection.bDepthValid && RgbDepthDifferenceCm <= DepthRgbDisagreementCm;
-	if (!OpeningDetection.bControlEligible) { LastVisionFailureReason=FString::Printf(TEXT("RGB-D candidate retained but not control-eligible: mono %.1fcm front %s delta %s (limit %.1fcm)"), OpeningDetection.MonocularDistanceCm, OpeningDetection.bDepthValid ? *FString::Printf(TEXT("%.1fcm"), OpeningDetection.FrontOpticalDepthCm) : TEXT("unmeasured"), OpeningDetection.bDepthValid ? *FString::Printf(TEXT("%.1fcm"), RgbDepthDifferenceCm) : TEXT("unmeasured"), DepthRgbDisagreementCm); }
+	if (!OpeningDetection.bControlEligible)
+	{
+		LastVisionFailureReason=FString::Printf(TEXT("depth-validation-rejected: mono %.1fcm front %s delta %s (limit %.1fcm)"), OpeningDetection.MonocularDistanceCm, OpeningDetection.bDepthValid ? *FString::Printf(TEXT("%.1fcm"), OpeningDetection.FrontOpticalDepthCm) : TEXT("unmeasured"), OpeningDetection.bDepthValid ? *FString::Printf(TEXT("%.1fcm"), RgbDepthDifferenceCm) : TEXT("unmeasured"), DepthRgbDisagreementCm);
+		if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
+	}
 	// Reject a discontinuous candidate rather than silently switching targets.
 	if ((AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning) && LastTrackedOpeningDetection.bValid)
 	{
@@ -2716,7 +2912,7 @@ void AAutomatedForklift::ProcessOpeningVision()
 		{
 			OpeningDetection.bValid=false; bLastVisionHadValidPair=false; ++LockedTargetMissFrames;
 			LastVisionFailureReason=FString::Printf(TEXT("candidate changed target: %.0fpx > %.0fpx"), FVector2D::Distance(OldCentre,NewCentre), AllowedShift);
-			if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(LastSuccessfulVisionPixels, true); SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
+			if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_VISION] target continuity rejected: %s"), *LastVisionFailureReason);
 			return;
 		}
@@ -2724,9 +2920,22 @@ void AAutomatedForklift::ProcessOpeningVision()
 		{
 			OpeningDetection.bValid=false; bLastVisionHadValidPair=false; ++LockedTargetMissFrames;
 			LastVisionFailureReason=FString::Printf(TEXT("tracked pair scale/range inconsistent: forward %.1fcm sep %.1f/%.1f ratio %.2f distance %.1f<- %.1f"), ForwardTravel, Sep, ExpectedSeparation, SeparationRatio, OpeningDetection.EstimatedDistanceCm, LastTrackedOpeningDetection.EstimatedDistanceCm);
-			if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(LastSuccessfulVisionPixels, true); SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
+			if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_VISION] target measurement rejected: %s"), *LastVisionFailureReason);
 			return;
+		}
+	}
+	if (OpeningDetection.bControlEligible && AutoPickupSelectedPallet.IsValid() && ForkCarriage && bAutoNeedsAnalysis)
+	{
+		FVector Center, Extent; AutoPickupSelectedPallet->GetActorBounds(true, Center, Extent);
+		const FVector Observed = ForkCarriage->GetComponentTransform().TransformPosition(OpeningDetection.OpeningCenterInForkCm);
+		const FBox TargetBounds(Center - Extent - FVector(30.f), Center + Extent + FVector(30.f));
+		if (!TargetBounds.IsInsideOrOn(Observed))
+		{
+			OpeningDetection.bControlEligible = false;
+			LastVisionFailureReason = TEXT("target-mismatch: RGB-D observation outside selected pallet association bounds");
+			if (bSavedLastValidVisionArtifact && !bSavedFirstVisionFailureArtifact) { SaveVisionTransitionArtifacts(Pixels, false); bSavedFirstVisionFailureArtifact = true; }
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_VISION] sensor=%d analysis=%d %s"), SensorFrameId, LastVisionFrameNumber, *LastVisionFailureReason);
 		}
 	}
 	LastVisionStageStatus=FString::Printf(TEXT("RGB body/opening/pair accepted; depth %s; control %s"), OpeningDetection.bDepthValid ? TEXT("front measured") : TEXT("not usable"), OpeningDetection.bControlEligible ? TEXT("eligible") : TEXT("held"));
@@ -2735,12 +2944,18 @@ void AAutomatedForklift::ProcessOpeningVision()
 	// or background geometry overwrite position/scale/time used for control.
 	if (OpeningDetection.bControlEligible)
 	{
-		LastTrackedOpeningDetection=OpeningDetection; LastTrackedOpeningTime=OpeningDetection.TimestampSeconds; LastTrackedActorLocation=GetActorLocation(); LastTrackedOpeningSeparationPx=Sep; LockedTargetMissFrames=0; TrackingRecoveryStartTime=-BIG_NUMBER; bLastVisionPartialTargetEvidence=false; LastVisionSuccessSensorFrameId=SensorFrameId; FirstVisionFailureAfterSuccessSensorFrameId=-1;
+		LastTrackedOpeningDetection=OpeningDetection; LastTrackedOpeningTime=OpeningDetection.TimestampSeconds; LastTrackedActorLocation=GetActorLocation(); LastTrackedOpeningSeparationPx=Sep; LockedTargetMissFrames=0; bLastVisionPartialTargetEvidence=false; LastVisionSuccessSensorFrameId=SensorFrameId; FirstVisionFailureAfterSuccessSensorFrameId=-1;
 		// Once detecting has assigned an ID, measurements may update only this
 		// continuity-checked target's world geometry.  No actor metadata enters it.
 		if (LockedTargetId > 0) UpdateLockedTargetWorldMeasurement(OpeningDetection);
 	}
-	LastSuccessfulVisionPixels = Pixels; bSavedLastValidVisionArtifact = true; bSavedFirstVisionFailureArtifact = false;
+	if (OpeningDetection.bControlEligible && bAutoNeedsAnalysis)
+	{
+		// Snapshot all channels and diagnostics now, while they still belong to
+		// this exact successful analysis.  A later failure may overwrite them.
+		SaveVisionTransitionArtifacts(Pixels, true);
+		LastSuccessfulVisionPixels = Pixels; bSavedLastValidVisionArtifact = true; bSavedFirstVisionFailureArtifact = false;
+	}
 	UE_LOG(LogTemp, Log, TEXT("[R16HD_AUTO_VISION] target=locked frame=%d pair=(%.0f,%.0f)-(%.0f,%.0f) dist=%.1f lateral=%.1f confidence=%.2f"), LastVisionFrameNumber, BestLC.X, BestLC.Y, BestRC.X, BestRC.Y, OpeningDetection.EstimatedDistanceCm, OpeningDetection.EstimatedLateralCm, Best);
 }
 #if 0 // orphaned state-string tail from merge
@@ -2900,6 +3115,16 @@ bool AAutomatedForklift::HasPhysicalPalletLift(float& OutPalletRiseCm) const
 bool AAutomatedForklift::HasPhysicalPalletLift(float& OutPalletRiseCm) const
 {
 	OutPalletRiseCm = 0.f;
+	const AActor* Selected = AutoPickupSelectedPallet.Get();
+	if (Selected)
+	{
+		OutPalletRiseCm = Selected->GetActorLocation().Z - AutoLiftPalletStartZ;
+		return OutPalletRiseCm > 2.f && IsSupportedPallet(Selected);
+	}
+	// A task with no identified pallet must never report another pallet's rise
+	// as its own completion.
+	return false;
+#if 0 // legacy unscoped contact checks are retained for merge history only
 	for (TActorIterator<APallet> It(GetWorld()); It; ++It)
 	{
 		FHitResult Hit; UPrimitiveComponent* Other = nullptr;
@@ -2919,6 +3144,7 @@ bool AAutomatedForklift::HasPhysicalPalletLift(float& OutPalletRiseCm) const
 		}
 	}
 	return false;
+#endif
 }
 void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 {
@@ -2928,8 +3154,200 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 	// be erased by the input system's per-frame zero-valued axis callbacks.
 	ClearAutomaticCommands();
 	AutoPickupStateElapsed += DeltaSeconds;
-	const bool bFresh = OpeningDetection.bValid && OpeningDetection.bControlEligible && GetWorld()->GetTimeSeconds() - OpeningDetection.TimestampSeconds <= VisionMaximumFrameAgeSeconds;
-	if (AutoPickupState == EAutoPickupState::Detecting) { if (bFresh) { if (LastStableOpeningVisionFrame != LastVisionFrameNumber) { ++OpeningStableFrames; LastStableOpeningVisionFrame = LastVisionFrameNumber; } } else { OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1; } AutoPickupStatus = !OpeningDetection.bValid ? FString::Printf(TEXT("RGB 삽입구 후보 %d개 — 유효한 쌍 없음"), LastVisionCandidateCount) : (!OpeningDetection.bDepthValid ? FString::Printf(TEXT("RGB 쌍은 확인됨 — Depth 대기/실패: %s"), *LastDepthReadStatus) : FString::Printf(TEXT("삽입구 쌍 확인 — 서로 다른 프레임 안정 %d/3"), OpeningStableFrames)); if (OpeningStableFrames >= 3) { LockedOpeningDetection = OpeningDetection; bPreApproachHeightAlignment = true; SetAutoPickupState(EAutoPickupState::Aligning, TEXT("안정 RGB-D 쌍 잠금 — 차체 정지 상태에서 포크 높이·좌우 사전 정렬")); } else if (AutoPickupStateElapsed > 5.f) CancelAutoPickup(OpeningDetection.bValid && !OpeningDetection.bDepthValid ? TEXT("RGB 쌍은 있으나 유효한 SceneDepth가 없음 — 자동 제어 보류") : TEXT("유효한 두 삽입구를 찾지 못함 — 수동 접근 위치 조정 필요"), true); return; }
+	if (AutoPickupState == EAutoPickupState::Detecting && bPickupPrepositionLift)
+	{
+		if (!AutoPickupSelectedPallet.IsValid()) { bPickupPrepositionLift = false; CancelAutoPickup(TEXT("예비 높이 조절 중 선택 대상이 사라졌습니다"), true); return; }
+		const float Error = PickupPrepositionLiftTarget - LiftCm;
+		if (FMath::Abs(Error) <= 2.f)
+		{
+			bPickupPrepositionLift = false; AutoPickupStateElapsed = 0.f;
+			OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1; OpeningDetection = FOpeningDetection();
+			LastTrackedOpeningDetection = FOpeningDetection(); LastTrackedOpeningTime = -BIG_NUMBER; LockedTargetMissFrames = 0;
+			bSavedLastValidVisionArtifact = bSavedFirstVisionFailureArtifact = false;
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_PICKUP_PREHEIGHT] reached attempt=%d lift=%.2f target=%.2f; waiting for fresh RGB-D"), AutoPickupAttemptId, LiftCm, PickupPrepositionLiftTarget);
+		}
+		else
+		{
+			if (FMath::Abs(LiftCm - PickupPrepositionLastLift) >= .25f) { PickupPrepositionLastLift = LiftCm; PickupPrepositionLastProgressTime = GetWorld()->GetTimeSeconds(); }
+			if (GetWorld()->GetTimeSeconds() - PickupPrepositionLastProgressTime > 3.f) { bPickupPrepositionLift = false; CancelAutoPickup(TEXT("예비 높이 조절 중 리프트가 움직이지 않습니다: 충돌 또는 행정 확인"), true); return; }
+			const float Rate = Error > 0.f ? Motion.UnloadedLiftSpeedCmPerSec : Motion.UnloadedLowerSpeedCmPerSec;
+			AutoLiftInput = FMath::Clamp(Error / FMath::Max(1.f, Rate * DeltaSeconds), -.4f, .4f);
+			AutoPickupStateElapsed = 0.f;
+			AutoPickupStatus = FString::Printf(TEXT("선반 촬영 높이 조절 %.1f / %.1fcm"), LiftCm, PickupPrepositionLiftTarget);
+			return;
+		}
+	}
+	if (LeftForkCollision && RightForkCollision && GetWorld() &&
+		(AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || AutoPickupState == EAutoPickupState::Inserting))
+	{
+		const FVector Origin = (LeftForkCollision->GetComponentLocation() + RightForkCollision->GetComponentLocation()) * .5f;
+		const FVector End = Origin + GetActorForwardVector() * 300.f;
+		FHitResult LaserHit;
+		FCollisionQueryParams Params(SCENE_QUERY_STAT(AutoPickupCenterGuide), false, this);
+		const bool bHit = GetWorld()->LineTraceSingleByChannel(LaserHit, Origin, End, ECC_Visibility, Params);
+		DrawDebugLine(GetWorld(), Origin, bHit ? LaserHit.ImpactPoint : End, FColor::Cyan, false, 0.f, 0, 1.5f);
+	}
+	bool bFresh = OpeningDetection.bValid && OpeningDetection.bControlEligible && GetWorld()->GetTimeSeconds() - OpeningDetection.TimestampSeconds <= VisionMaximumFrameAgeSeconds;
+	if (bFresh && AutoPickupSelectedPallet.IsValid() && ForkCarriage)
+	{
+		// Association only: the selected actor identifies the intended pallet;
+		// the fork control geometry still comes from the RGB-D observation.
+		FVector TargetCenter, TargetExtent;
+		AutoPickupSelectedPallet->GetActorBounds(true, TargetCenter, TargetExtent);
+		const FVector ObservedWorld = ForkCarriage->GetComponentTransform().TransformPosition(OpeningDetection.OpeningCenterInForkCm);
+		const FBox AssociationBox(TargetCenter - TargetExtent - FVector(30.f), TargetCenter + TargetExtent + FVector(30.f));
+		if (!AssociationBox.IsInsideOrOn(ObservedWorld))
+		{
+			bFresh = false;
+			AutoPickupStatus = TEXT("RGB-D observation does not match selected pallet; holding");
+		}
+	}
+	FOpeningDetection LockedOdometryPrediction;
+	// An odometry prediction does not prove that the selected pallet is still
+	// present or that its openings remain clear.  Preserve it for ROI prediction
+	// only; approach and alignment require a fresh RGB-D observation.
+	const bool bUsingLockedOdometry = false;
+	const FOpeningDetection& ControlDetection = bFresh ? OpeningDetection : LockedOdometryPrediction;
+	const bool bHasControlGeometry = bFresh || bUsingLockedOdometry;
+	const bool bObservationRequired = AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning;
+	if (bObservationRequired)
+	{
+		const float Now = GetWorld()->GetTimeSeconds();
+		if (!bFresh && TrackingRecoveryStartTime <= -BIG_NUMBER * .5f)
+		{
+			TrackingRecoveryStartTime = Now;
+			TrackingRecoveryStableFrames = 0;
+			TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
+			TrackingRecoveryRecentObservations = 0;
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] lost attempt=%d target=%d state=%s sensor=%d analysis=%d time=%.3f lastValid=%.3f reason=%s"), AutoPickupAttemptId, LockedTargetId, *AutoPickupStateToString(AutoPickupState), LastProcessedSensorFrameId, LastVisionFrameNumber, Now, LastTrackedOpeningTime, *LastVisionFailureReason);
+		}
+		if (TrackingRecoveryStartTime > -BIG_NUMBER * .5f)
+		{
+			const float RecoveryAge = FMath::Max(0.f, Now - TrackingRecoveryStartTime);
+			const float TotalRecoveryAge = TrackingRecoveryAccumulatedSeconds + RecoveryAge;
+			if (RecoveryAge >= TrackingRecoveryTimeoutSeconds || TotalRecoveryAge >= TrackingRecoveryTotalTimeoutSeconds)
+			{
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] timeout attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f total=%.3f stable=%d lastValidAge=%.3f"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TotalRecoveryAge, TrackingRecoveryStableFrames, LastTrackedOpeningTime > -BIG_NUMBER*.5f ? Now - LastTrackedOpeningTime : -1.f);
+				if (TotalRecoveryAge < TrackingRecoveryTotalTimeoutSeconds && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid() && LockedTargetId > 0)
+				{
+					++AutoPickupRecoveryBackoutAttempts;
+					TrackingRecoveryAccumulatedSeconds = TotalRecoveryAge;
+					TrackingRecoveryStartTime = -BIG_NUMBER;
+					TrackingRecoveryStableFrames = 0; TrackingRecoveryLastAnalysisFrame = -1; TrackingRecoveryRecentObservations = 0;
+					bDetectionBackoutAttempted = bDetectionBackoutActive = bDetectionBackoutReacquiringLockedTarget = true;
+					DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+					OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
+					UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/2 max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, DetectionBackoutTargetCm);
+					SetAutoPickupState(EAutoPickupState::Detecting, TEXT("동일 목표 관측 상실 — 후방 확인 후 짧게 후진·재탐색"));
+					return;
+				}
+				CancelAutoPickup(TEXT("관측 복구 시간 초과: 같은 목표의 연속 RGB-D 관측 부족"), true);
+				return;
+			}
+			if (TrackingRecoveryLastAnalysisFrame != LastVisionFrameNumber)
+			{
+				TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
+				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0x1f;
+				TrackingRecoveryStableFrames = 0;
+				for (int32 Bit = 0; Bit < 5; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
+				UE_LOG(LogTemp, Log, TEXT("[R16HD_RECOVERY] candidate attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f valid=%d/5 fresh=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TrackingRecoveryStableFrames, bFresh);
+			}
+			if (!bFresh || TrackingRecoveryStableFrames < 3)
+			{
+				AutoPickupStatus = FString::Printf(TEXT("관측 복구 %.1f/%.1fs (누적 %.1f/%.1fs), 최근 5프레임 동일 목표 %d/3; %s"), RecoveryAge, TrackingRecoveryTimeoutSeconds, TotalRecoveryAge, TrackingRecoveryTotalTimeoutSeconds, TrackingRecoveryStableFrames, bFresh ? TEXT("확인 중") : *LastVisionFailureReason);
+				return;
+			}
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] reacquired attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f stable=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TrackingRecoveryStableFrames);
+			TrackingRecoveryAccumulatedSeconds = TotalRecoveryAge;
+			TrackingRecoveryStartTime = -BIG_NUMBER;
+			TrackingRecoveryStableFrames = 0;
+			TrackingRecoveryLastAnalysisFrame = -1;
+			TrackingRecoveryRecentObservations = 0;
+		}
+	}
+	if (AutoPickupState == EAutoPickupState::Detecting)
+	{
+		if (!bFresh && !bDetectionBackoutAttempted && AutoPickupStateElapsed >= 2.f && AutoPickupSelectedPallet.IsValid() && bDepthFrameValid && DepthFrameId == LastProcessedSensorFrameId && GetWorld()->GetTimeSeconds() - DepthFrameTimestampSeconds <= VisionMaximumFrameAgeSeconds)
+		{
+			const int32 CentreIndex = (PalletSensorHeightPx / 2) * PalletSensorWidthPx + PalletSensorWidthPx / 2;
+			if (LatestDepthCm.IsValidIndex(CentreIndex))
+			{
+				const float D = LatestDepthCm[CentreIndex];
+				FVector Centre, Extent; AutoPickupSelectedPallet->GetActorBounds(true, Centre, Extent);
+				const FVector DepthPoint = DepthFrameCameraTransform.TransformPosition(FVector(D, 0.f, 0.f));
+				if (FMath::IsFinite(D) && D >= DepthMinimumCm && D <= 180.f && FBox(Centre-Extent-FVector(30.f), Centre+Extent+FVector(30.f)).IsInsideOrOn(DepthPoint))
+				{
+					bDetectionBackoutAttempted = bDetectionBackoutActive = true;
+					DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+					TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
+					UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] start attempt=%d target=%s depth=%.1fcm capture=%d limit=%.1fcm"), AutoPickupAttemptId, *GetNameSafe(AutoPickupSelectedPallet.Get()), D, DepthFrameId, DetectionBackoutTargetCm);
+				}
+			}
+		}
+		if (bDetectionBackoutActive)
+		{
+			const float Travel = FMath::Max(0.f, FVector::DotProduct(DetectionBackoutStart-GetActorLocation(), DetectionBackoutForward));
+			if (TrackingRecoveryLastAnalysisFrame != LastVisionFrameNumber)
+			{
+				TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
+				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0x1f;
+				TrackingRecoveryStableFrames = 0;
+				for (int32 Bit=0; Bit<5; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
+			}
+			const float MinimumRecoveryTravel = (bDetectionBackoutReacquiringLockedTarget || InitialOpeningSearchBackouts > 0) ? FMath::Min(10.f, DetectionBackoutTargetCm) : 0.f;
+			if ((bFresh && TrackingRecoveryStableFrames >= 3 && Travel >= MinimumRecoveryTravel) || Travel >= DetectionBackoutTargetCm)
+			{
+				bDetectionBackoutActive = false; AutoPickupStateElapsed = 0.f;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] stop attempt=%d travel=%.1f fresh=%d stable=%d/5"), AutoPickupAttemptId, Travel, bFresh, TrackingRecoveryStableFrames);
+			}
+			else
+			{
+				if (bFresh && Travel >= MinimumRecoveryTravel) { AutoPickupStatus = FString::Printf(TEXT("후진 일시 정지: 동일 목표 확인 %d/3"), TrackingRecoveryStableFrames); return; }
+				if (!NavigationSensor || !NavigationSensor->bScanEnabled || GetWorld()->GetTimeSeconds()-NavigationSensor->GetLatestScan().TimestampSeconds > NavigationSensor->GetScanTimeout() || DeltaSeconds > .15f)
+				{ AutoPickupStatus = TEXT("후진 탐색 대기: LiDAR 또는 프레임 갱신 필요"); if (AutoPickupStateElapsed > 8.f) CancelAutoPickup(TEXT("후진 탐색 중 LiDAR 또는 프레임 갱신 실패"), true); return; }
+				FHitResult Hit; const FVector ReverseDelta = -DetectionBackoutForward * FMath::Min(10.f, DetectionBackoutTargetCm-Travel);
+				bool bBlocked = SweepForkliftBody(ReverseDelta, TEXT("detection backout body"), Hit);
+				for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), LeftForkCollision.Get(), RightForkCollision.Get()})
+					if (!bBlocked && Part) bBlocked = SweepForkliftPart(Part, ReverseDelta, TEXT("detection backout part"), Hit) || SweepForkPartAgainstFixedObstacle(Part, ReverseDelta, TEXT("detection backout fixed"), Hit);
+				if (bBlocked || AutoPickupStateElapsed > 8.f) { CancelAutoPickup(bBlocked ? TEXT("구멍 탐색 후진 중 장애물") : TEXT("구멍 탐색 후진 정체"), true); return; }
+				AutoDriveInput = -FMath::Min(8.f, (DetectionBackoutTargetCm-Travel)/FMath::Max(.001f, DeltaSeconds)) / FMath::Max(1.f, Motion.ReverseSpeedCmPerSec);
+				if (LockedTargetId == 0 && InitialOpeningSearchBackouts > 0)
+				{
+					const float Turned = FMath::FindDeltaAngleDegrees(InitialSearchYawStartDeg, GetActorRotation().Yaw);
+					const float RemainingYaw = InitialSearchYawOffsetDeg - Turned;
+					const float YawRate = FMath::Clamp(RemainingYaw * 1.5f, -2.f, 2.f);
+					if (FMath::Abs(RemainingYaw) > .15f && !WouldForkRotationHitFixedObstacle(YawRate * DeltaSeconds))
+						AutoSteerInput = YawRate / FMath::Max(1.f, Motion.SteeringRateDegPerSec);
+				}
+				AutoPickupStatus = FString::Printf(TEXT("구멍 시야 확보 후진 %.1f/%.1fcm"), Travel, DetectionBackoutTargetCm);
+				return;
+			}
+		}
+		if (bFresh) { if (LastStableOpeningVisionFrame != LastVisionFrameNumber) { ++OpeningStableFrames; LastStableOpeningVisionFrame = LastVisionFrameNumber; } } else { OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1; }
+		AutoPickupStatus = !OpeningDetection.bValid ? FString::Printf(TEXT("RGB 삽입구 후보 %d개 — 유효한 쌍 없음"), LastVisionCandidateCount) : (!OpeningDetection.bDepthValid ? FString::Printf(TEXT("RGB 쌍은 확인됨 — Depth 대기/실패: %s"), *LastDepthReadStatus) : FString::Printf(TEXT("삽입구 쌍 확인 — 서로 다른 프레임 안정 %d/3"), OpeningStableFrames));
+		if (OpeningStableFrames >= 3) { LockedOpeningDetection = OpeningDetection; bPreApproachHeightAlignment = true; SetAutoPickupState(EAutoPickupState::Aligning, TEXT("안정 RGB-D 쌍 잠금 — 차체 정지 상태에서 포크 높이·좌우 사전 정렬")); bDetectionBackoutReacquiringLockedTarget = false; }
+		else if (AutoPickupStateElapsed > 5.f)
+		{
+			if (bDetectionBackoutReacquiringLockedTarget && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid())
+			{
+				++AutoPickupRecoveryBackoutAttempts; bDetectionBackoutActive = true;
+				DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+				TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/2 max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, DetectionBackoutTargetCm);
+			}
+			else if (LockedTargetId == 0 && InitialOpeningSearchBackouts < 2 && AutoPickupSelectedPallet.IsValid())
+			{
+				++InitialOpeningSearchBackouts; bDetectionBackoutActive = bDetectionBackoutAttempted = true;
+				DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+				InitialSearchYawStartDeg = GetActorRotation().Yaw; InitialSearchYawOffsetDeg = InitialOpeningSearchBackouts == 1 ? 3.f : -6.f;
+				TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
+				OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_INITIAL_SEARCH] attempt=%d target=%s retry=%d/2 backout=%.1fcm yawOffset=%.1fdeg"), AutoPickupAttemptId, *GetNameSafe(AutoPickupSelectedPallet.Get()), InitialOpeningSearchBackouts, DetectionBackoutTargetCm, InitialSearchYawOffsetDeg);
+			}
+			else CancelAutoPickup(OpeningDetection.bValid && !OpeningDetection.bDepthValid ? TEXT("RGB 쌍은 있으나 유효한 SceneDepth가 없음 — 자동 제어 보류") : TEXT("후진 재탐색 후에도 유효한 두 삽입구를 찾지 못함"), true);
+		}
+		return;
+	}
 	if (AutoPickupState == EAutoPickupState::Approaching)
 	{
 		if (bFresh && bResumeAlignmentAfterTracking)
@@ -2938,39 +3356,38 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			SetAutoPickupState(EAutoPickupState::Aligning, TEXT("fresh RGB-D target reacquired; resume fork alignment"));
 			return;
 		}
-		if (!bFresh)
-		{
-			if (TrackingRecoveryStartTime <= -BIG_NUMBER*.5f) TrackingRecoveryStartTime = GetWorld()->GetTimeSeconds();
-			// Stop first.  The next vision passes use the expanding tracked ROI and
-			// still run the global proposal search; no old detection is used to drive.
-			AutoPickupStatus = FString::Printf(TEXT("접근 중 현재 관측 상실 — ROI 확대 재탐색 %d/6 (마지막 유효 %.1fs 전)"), LockedTargetMissFrames, LastTrackedOpeningTime > -BIG_NUMBER*.5f ? GetWorld()->GetTimeSeconds()-LastTrackedOpeningTime : -1.f);
-			if (LockedTargetMissFrames > 6) CancelAutoPickup(TEXT("근거리 재탐색과 전체 탐색 모두에서 삽입구 쌍을 다시 찾지 못함"), true);
-			return;
-		}
-		const float RawLateral = OpeningDetection.EstimatedLateralCm;
+		const float RawLateral = ControlDetection.EstimatedLateralCm;
 		// Never let an old, opposite-side measurement steer the vehicle.  A large
 		// discontinuity is a target/measurement event and resets the filter rather
 		// than making its delayed value cross zero on a later frame.
 		if (AutoPickupStateElapsed < .15f || FMath::Abs(RawLateral-FilteredApproachLateralCm)>10.f || RawLateral*FilteredApproachLateralCm<0.f && FMath::Abs(RawLateral)>3.f) FilteredApproachLateralCm = RawLateral;
 		else FilteredApproachLateralCm = FMath::Lerp(FilteredApproachLateralCm, RawLateral, .35f);
 		float ForkTipRemaining, RemainingAdvance, ReachRemaining, ChassisAdvance, ForkLateralError, ForkLiftCorrection;
-		if (!ComputeAutoInsertionGeometry(OpeningDetection, ForkTipRemaining, RemainingAdvance, ReachRemaining, ChassisAdvance, ForkLateralError, ForkLiftCorrection))
+		if (!ComputeAutoInsertionGeometry(ControlDetection, ForkTipRemaining, RemainingAdvance, ReachRemaining, ChassisAdvance, ForkLateralError, ForkLiftCorrection))
 		{
 			CancelAutoPickup(TEXT("접근 기하 계산 실패 — 현재 ForkCarriage RGB-D 좌표 미측정"), true); return;
 		}
+		// R/F stays where the operator left it.  Approach only closes the safe
+		// fork-tip-to-front gap; the later insertion state advances the chassis
+		// through the separately verified physical insertion depth.
 		AutoRequiredForkAdvanceCm = RemainingAdvance;
-		AutoChassisAdvanceNeededCm = ChassisAdvance;
-		AutoApproachRequiredTravelCm = ChassisAdvance;
-		LastAutoCameraDistanceCm = OpeningDetection.EstimatedDistanceCm;
+		AutoChassisAdvanceNeededCm = FMath::Max(0.f, ForkTipRemaining - AutoApproachForkTipClearanceCm);
+		AutoApproachRequiredTravelCm = AutoChassisAdvanceNeededCm;
+		LastAutoCameraDistanceCm = ControlDetection.EstimatedDistanceCm;
 		LastAutoForkTipRemainingCm = ForkTipRemaining;
 		LastAutoApproachTravelCm = FVector::DotProduct(GetActorLocation() - AutoApproachStartLocation, AutoApproachStartForward);
-		const float DirectionErrorDeg = FMath::Abs(FMath::RadiansToDegrees(OpeningDetection.FrontYawErrorRad));
+		const float DirectionErrorDeg = FMath::Abs(FMath::RadiansToDegrees(ControlDetection.FrontYawErrorRad));
 		const bool bDirectionNeedsChassis = DirectionErrorDeg > AutoDirectionToleranceDeg;
-		const bool bChassisCloseEnough = AutoChassisAdvanceNeededCm <= AutoChassisApproachToleranceCm;
-		const bool bWithinForkRange = FMath::Abs(ForkLateralError) <= Dimensions.ForkSideShiftCm + AutoApproachLateralToleranceCm;
-		if (bChassisCloseEnough && bWithinForkRange && !bDirectionNeedsChassis)
+		// The insertion plan already contains the fork-tip gap plus insertion
+		// depth. Once chassis heading is acceptable and the remaining lateral
+		// offset is physically reachable by side shift, stop steering and verify
+		// the fork alignment and the whole straight path immediately.
+		const bool bWithinForkRange = FMath::Abs(ForkLateralError) <= Dimensions.ForkSideShiftCm;
+		if (bWithinForkRange && !bDirectionNeedsChassis)
 		{
-			SetAutoPickupState(EAutoPickupState::Aligning, TEXT("차체 접근 완료 — R/F 행정과 포크 높이·좌우 정렬 시작"));
+			AutoDriveInput = AutoSteerInput = 0.f;
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_APPROACH] aligned-for-fork capture=%d analysis=%d lateral=%.2f yaw=%.2f tipGap=%.2f; stop steering and verify straight insertion"), LastProcessedSensorFrameId, LastVisionFrameNumber, ForkLateralError, DirectionErrorDeg, ForkTipRemaining);
+			SetAutoPickupState(EAutoPickupState::Aligning, TEXT("차체 방향·좌우 범위 확인 — 정지 후 포크 정렬 및 직선 경로 검증"));
 			return;
 		}
 		// Movement beyond this plan means either the observation changed or a
@@ -2980,14 +3397,15 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		// after direction correction), but only then do we rebase the travel
 		// origin/budget.  Cumulative travel is never compared with a decreasing
 		// "current remaining" distance.
-		if (AutoChassisAdvanceNeededCm > FMath::Max(5.f, AutoApproachTravelBudgetCm - LastAutoApproachTravelCm))
+		if (bFresh && AutoChassisAdvanceNeededCm > FMath::Max(5.f, AutoApproachTravelBudgetCm - LastAutoApproachTravelCm))
 		{
 			AutoApproachStartLocation = GetActorLocation(); AutoApproachStartForward = GetActorForwardVector();
 			AutoApproachPlannedTravelCm = AutoChassisAdvanceNeededCm; AutoApproachTravelBudgetCm = AutoApproachPlannedTravelCm + 35.f;
 			LastAutoApproachTravelCm = 0.f; ++AutoApproachReplanCount;
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_AUTO_APPROACH] replan=%d remaining=%.1fcm reason=fresh RGB-D geometry changed"), AutoApproachReplanCount, AutoChassisAdvanceNeededCm);
 		}
-		if (ForkTipRemaining < -AutoRequiredInsertionCm || LastAutoApproachTravelCm > AutoApproachTravelBudgetCm)
+		const float VerifiedInsertionDepthCm = FMath::Max(AutoRequiredInsertionCm, Dimensions.ForkLengthCm - 10.f);
+		if (ForkTipRemaining < -VerifiedInsertionDepthCm || LastAutoApproachTravelCm > AutoApproachTravelBudgetCm)
 		{
 			CancelAutoPickup(TEXT("접근 계획 범위 초과 — 포크끝/리치/삽입량 재측정 필요"), true); return;
 		}
@@ -2999,49 +3417,47 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		// from the steering command until a true orientation measurement exists.
 		if (TravelDelta > 10.f) { AutoApproachHeadingErrorRad = FMath::Atan2(FilteredApproachLateralCm - PreviousApproachLateralCm, TravelDelta); PreviousApproachLateralCm = FilteredApproachLateralCm; LastAutoApproachTravelForHeadingCm = LastAutoApproachTravelCm; }
 		const float LateralSteer = bApproachSteeringInDeadband ? 0.f : FilteredApproachLateralCm * AutoApproachLateralSteerGain;
-		const float HeadingSteer = OpeningDetection.bDepthValid ? FMath::Clamp(-OpeningDetection.FrontYawErrorRad * AutoApproachHeadingSteerGain, -.12f, .12f) : 0.f;
-		const float DesiredSteer = bAutoApproachStraightDiagnostic ? 0.f : FMath::Clamp(LateralSteer + HeadingSteer, -AutoApproachMaximumSteer, AutoApproachMaximumSteer);
+		// A verified straight target stays straight: yaw noise below the same
+		// alignment tolerance cannot accumulate a steering command.
+		const float HeadingSteer = ControlDetection.bDepthValid && DirectionErrorDeg > AutoDirectionToleranceDeg ? FMath::Clamp(-ControlDetection.FrontYawErrorRad * AutoApproachHeadingSteerGain, -.12f, .12f) : 0.f;
+		const bool bTurnInPlace = bDirectionNeedsChassis && bWithinForkRange;
+		const float DesiredSteer = bAutoApproachStraightDiagnostic ? 0.f : FMath::Clamp(bTurnInPlace ? HeadingSteer : LateralSteer + HeadingSteer, -AutoApproachMaximumSteer, AutoApproachMaximumSteer);
 		AutoSteerInput = FMath::FInterpConstantTo(LastAppliedSteerInput, DesiredSteer, DeltaSeconds, AutoApproachSteerRatePerSecond);
 		const float NearScale = FMath::Clamp(AutoChassisAdvanceNeededCm / 90.f, .25f, 1.f);
-		AutoDriveInput = AutoApproachSpeedScale * NearScale;
+		const float SpeedScale = AutoApproachMaximumSpeedCmPerSec / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec);
+		AutoDriveInput = bTurnInPlace ? 0.f : FMath::Min(AutoApproachSpeedScale * NearScale, SpeedScale);
+		if (bTurnInPlace) DriveInput = 0.f;
 		const float Now = GetWorld()->GetTimeSeconds();
-		if (OpeningDetection.EstimatedDistanceCm < AutoApproachLastProgressDistanceCm - 4.f) { AutoApproachLastProgressDistanceCm = OpeningDetection.EstimatedDistanceCm; AutoApproachLastProgressTime = Now; }
-		bLastAutoApproachBlocked = AutoPickupStateElapsed > 1.0f && LastAutoApproachTravelCm < 2.f;
-		AutoPickupStatus = FString::Printf(TEXT("접근 중 — 필요 포크전진 %.0fcm, R/F 잔여 %.0fcm, 차체 추가 %.0fcm, 방향 %.1fdeg"), AutoRequiredForkAdvanceCm, ReachRemaining, AutoChassisAdvanceNeededCm, DirectionErrorDeg);
-		UE_LOG(LogTemp, Log, TEXT("[R16HD_AUTO_APPROACH] rawLat=%.2f filteredLat=%.2f heading=%.3frad lateralCmd=%.3f headingCmd=%.3f steer=%.3f yaw=%.3f travel=%.1f dist=%.1f"), RawLateral, FilteredApproachLateralCm, AutoApproachHeadingErrorRad, LateralSteer, HeadingSteer, AutoSteerInput, LastAutoYawDeltaDeg, LastAutoApproachTravelCm, OpeningDetection.EstimatedDistanceCm);
-		if (bLastAutoApproachBlocked) CancelAutoPickup(TEXT("접근 명령은 적용됐으나 차체가 이동하지 않음 — Sweep/충돌 로그 확인 필요"), true);
-		else if (LastAutoApproachTravelCm > 35.f && Now - AutoApproachLastProgressTime > 2.5f) CancelAutoPickup(TEXT("차체는 이동했지만 영상 거리 갱신이 없음 — 같은 목표 재인식 필요"), true);
-		else
+		if (ControlDetection.EstimatedDistanceCm < AutoApproachLastProgressDistanceCm - 4.f) { AutoApproachLastProgressDistanceCm = ControlDetection.EstimatedDistanceCm; AutoApproachLastProgressTime = Now; }
+		// At the capped 5 cm/s command the drivetrain needs more than a single
+		// tick window to overcome acceleration/static friction.  Treat only a
+		// sustained lack of measured chassis travel as a blocked approach.
+		bLastAutoApproachBlocked = AutoPickupStateElapsed > 3.0f && LastAutoApproachTravelCm < .5f;
+		AutoPickupStatus = FString::Printf(TEXT("접근 중 — %s 필요 포크전진 %.0fcm, R/F 잔여 %.0fcm, 차체 추가 %.0fcm, 방향 %.1fdeg"), bUsingLockedOdometry ? TEXT("잠금 목표 오도메트리") : TEXT("실측"), AutoRequiredForkAdvanceCm, ReachRemaining, AutoChassisAdvanceNeededCm, DirectionErrorDeg);
+		UE_LOG(LogTemp, Log, TEXT("[R16HD_AUTO_APPROACH] source=%s rawLat=%.2f filteredLat=%.2f heading=%.3frad lateralCmd=%.3f headingCmd=%.3f steer=%.3f yaw=%.3f travel=%.1f dist=%.1f"), bUsingLockedOdometry ? TEXT("locked-odometry") : TEXT("fresh-rgbd"), RawLateral, FilteredApproachLateralCm, AutoApproachHeadingErrorRad, LateralSteer, HeadingSteer, AutoSteerInput, LastAutoYawDeltaDeg, LastAutoApproachTravelCm, ControlDetection.EstimatedDistanceCm);
+		// A locked target is expressed again in the *current* ForkCarriage frame
+		// every control tick.  Therefore this fork-tip gap is the single approach
+		// distance source.  Do not fail merely because a new RGB-D pair was not
+		// produced while the chassis is deliberately moving at <= 5 cm/s.
+		if (LastApproachDistanceLogSensorFrameId != SensorFrameId)
 		{
-			// Time is a diagnostic guard derived from *remaining* chassis distance
-			// and the current commanded (decelerated) speed.  It cannot fail a
-			// moving approach merely because its original range estimate was wrong.
-			const float CommandSpeed = FMath::Max(1.f, Motion.ForwardSpeedCmPerSec * FMath::Abs(AutoDriveInput));
-			const float DynamicBudget = FMath::Max(4.f, AutoChassisAdvanceNeededCm / CommandSpeed + 3.f);
-			if (AutoPickupStateElapsed > DynamicBudget && Now - AutoApproachLastProgressTime > 1.5f)
-				CancelAutoPickup(TEXT("접근 진행 정지 — 실제 이동/깊이 거리 갱신이 계획과 일치하지 않음"), true);
+			LastApproachDistanceLogSensorFrameId = SensorFrameId;
+			const FString RawDepthText = bFresh ? FString::Printf(TEXT("%.2f"), OpeningDetection.FrontOpticalDepthCm) : TEXT("not-refreshed");
+			UE_LOG(LogTemp, Log, TEXT("[R16HD_AUTO_APPROACH_DISTANCE] source=%s controlTick=%llu sensorFrame=%d actualTravel=%.2fcm planBudget=%.2fcm forkTipToFront=%.2fcm sensorX=%.2fcm rawDepth=%s"), bUsingLockedOdometry ? TEXT("locked-odometry") : TEXT("fresh-rgbd"), static_cast<uint64>(GFrameCounter), SensorFrameId, LastAutoApproachTravelCm, AutoApproachTravelBudgetCm, ForkTipRemaining, ControlDetection.EstimatedDistanceCm, *RawDepthText);
 		}
+		if (bLastAutoApproachBlocked) CancelAutoPickup(TEXT("접근 명령은 적용됐으나 차체가 이동하지 않음 — Sweep/충돌 로그 확인 필요"), true);
+		else if (LastAutoApproachTravelCm > AutoApproachTravelBudgetCm)
+			CancelAutoPickup(TEXT("잠금 목표의 포크 전방 거리를 넘어 차체가 계획 범위를 초과함"), true);
 		return;
 	}
 	if (AutoPickupState == EAutoPickupState::Aligning)
 	{
-		if (!bFresh)
-		{
-			bResumeAlignmentAfterTracking = true;
-			if (TrackingRecoveryStartTime <= -BIG_NUMBER*.5f) TrackingRecoveryStartTime = GetWorld()->GetTimeSeconds();
-			SetAutoPickupState(EAutoPickupState::Approaching, TEXT("alignment observation lost; hold and reacquire locked target"));
-			return;
-		}
-	}
-	if (AutoPickupState == EAutoPickupState::Aligning)
-	{
-		if (!bFresh) { CancelAutoPickup(TEXT("정렬 중 현재 RGB-D 측정 상실 — 오래된 구멍 좌표로 포크를 움직이지 않음"), true); return; }
-		const float DirectionErrorDeg = FMath::Abs(FMath::RadiansToDegrees(OpeningDetection.FrontYawErrorRad));
-		if (DirectionErrorDeg > AutoDirectionToleranceDeg) { SetAutoPickupState(EAutoPickupState::Approaching, TEXT("전면 방향 오차는 사이드시프트로 보정 불가 — 차체 방향 재정렬")); return; }
+		if (!bHasControlGeometry) { CancelAutoPickup(TEXT("정렬 중 현재 RGB-D 측정 상실 — 오래된 구멍 좌표로 포크를 움직이지 않음"), true); return; }
+		const float DirectionErrorDeg = FMath::Abs(FMath::RadiansToDegrees(ControlDetection.FrontYawErrorRad));
 		const float UsableOpeningWidth = VisionKnownOpeningWidthCm - 2.f * AutoForkOpeningSideClearanceCm;
 		if (Dimensions.ForkWidthCm > UsableOpeningWidth) { CancelAutoPickup(FString::Printf(TEXT("포크 폭 %.1fcm이 입구 유효폭 %.1fcm보다 큼"), Dimensions.ForkWidthCm, UsableOpeningWidth), true); return; }
 		float ForkTipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection;
-		if (!ComputeAutoInsertionGeometry(OpeningDetection, ForkTipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection))
+		if (!ComputeAutoInsertionGeometry(ControlDetection, ForkTipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection))
 		{
 			CancelAutoPickup(TEXT("정렬 기하 계산 실패 — 현재 ForkCarriage 좌표 미측정"), true); return;
 		}
@@ -3049,13 +3465,22 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		// One geometry path is used for both the displayed feasible interval and
 		// the actuator-stroke decision.  The camera rides with ForkCarriage, so
 		// camera-local height must never be compared directly with lift stroke.
-		if (!ComputeOpeningHeightAlignment(OpeningDetection, LastAllowedForkTopMinCm, LastAllowedForkTopMaxCm, LastForkTopLocalCm, LastHeightTargetLiftCm))
+		if (!ComputeOpeningHeightAlignment(ControlDetection, LastAllowedForkTopMinCm, LastAllowedForkTopMaxCm, LastForkTopLocalCm, LastHeightTargetLiftCm))
 		{
 			SetAutoPickupState(EAutoPickupState::Approaching, TEXT("opening height not measured; hold and reacquire"));
 			return;
 		}
 		LastMeasuredOpeningBottomCm = LastAllowedForkTopMinCm - AutoForkOpeningBottomClearanceCm - Dimensions.ForkThicknessCm;
 		LastMeasuredOpeningTopCm = LastAllowedForkTopMaxCm + AutoForkOpeningBottomClearanceCm;
+		// A capture cycle can advance while control is using the same locked
+		// world target.  Log only a genuinely new RGB-D observation, not each
+		// odometry-control tick.
+		const bool bNewHeightSensorDecision = bFresh && LastHeightDecisionSensorFrameId != LastProcessedSensorFrameId;
+		if (bNewHeightSensorDecision)
+		{
+			LastHeightDecisionSensorFrameId = LastProcessedSensorFrameId;
+			UE_LOG(LogTemp, Log, TEXT("[R16HD_HEIGHT] controlTick=%llu sensorFrame=%d attempt=%d target=%d forkTopLocal=%.2f allowed=%.2f..%.2f currentLift=%.2f targetLift=%.2f"), static_cast<uint64>(GFrameCounter), SensorFrameId, AutoPickupAttemptId, LockedTargetId, LastForkTopLocalCm, LastAllowedForkTopMinCm, LastAllowedForkTopMaxCm, LiftCm, LastHeightTargetLiftCm);
+		}
 		if (LastAllowedForkTopMinCm > LastAllowedForkTopMaxCm)
 		{
 			if (LastStableAlignmentVisionFrame != LastVisionFrameNumber) { ++InvalidHeightRangeVisionFrames; LastStableAlignmentVisionFrame=LastVisionFrameNumber; }
@@ -3068,44 +3493,381 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		if (bTargetLiftOutsideStroke)
 		{
 			if (LastStableAlignmentVisionFrame != LastVisionFrameNumber) { ++InvalidHeightRangeVisionFrames; LastStableAlignmentVisionFrame=LastVisionFrameNumber; }
-			const float LeftHeight = OpeningDetection.LeftMeasuredOpeningHeightCm > 1.f ? OpeningDetection.LeftMeasuredOpeningHeightCm : OpeningDetection.MeasuredOpeningHeightCm;
-			const float RightHeight = OpeningDetection.RightMeasuredOpeningHeightCm > 1.f ? OpeningDetection.RightMeasuredOpeningHeightCm : OpeningDetection.MeasuredOpeningHeightCm;
-			UE_LOG(LogTemp, Warning, TEXT("[R16HD_HEIGHT] attempt=%d target=%d frame=%d function=Aligning target-outside-stroke currentLift=%.2f targetLift=%.2f stroke=0..%.2f forkTopLocal=%.2f allowed=%.2f..%.2f leftZ=%.2f h=%.2f rightZ=%.2f h=%.2f forkThickness=%.2f clearance=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LiftCm, LastHeightTargetLiftCm, RequiredLiftStrokeCm, LastForkTopLocalCm, LastAllowedForkTopMinCm, LastAllowedForkTopMaxCm, OpeningDetection.LeftOpeningCenterInForkCm.Z, LeftHeight, OpeningDetection.RightOpeningCenterInForkCm.Z, RightHeight, Dimensions.ForkThicknessCm, AutoForkOpeningBottomClearanceCm);
+			const float LeftHeight = ControlDetection.LeftMeasuredOpeningHeightCm > 1.f ? ControlDetection.LeftMeasuredOpeningHeightCm : ControlDetection.MeasuredOpeningHeightCm;
+			const float RightHeight = ControlDetection.RightMeasuredOpeningHeightCm > 1.f ? ControlDetection.RightMeasuredOpeningHeightCm : ControlDetection.MeasuredOpeningHeightCm;
+			if (bNewHeightSensorDecision) UE_LOG(LogTemp, Warning, TEXT("[R16HD_HEIGHT] controlTick=%llu sensorFrame=%d attempt=%d target=%d no-intersection currentLift=%.2f targetLift=%.2f stroke=0..%.2f forkTopLocal=%.2f allowed=%.2f..%.2f leftZ=%.2f h=%.2f rightZ=%.2f h=%.2f forkThickness=%.2f clearance=%.2f"), static_cast<uint64>(GFrameCounter), SensorFrameId, AutoPickupAttemptId, LockedTargetId, LiftCm, LastHeightTargetLiftCm, RequiredLiftStrokeCm, LastForkTopLocalCm, LastAllowedForkTopMinCm, LastAllowedForkTopMaxCm, ControlDetection.LeftOpeningCenterInForkCm.Z, LeftHeight, ControlDetection.RightOpeningCenterInForkCm.Z, RightHeight, Dimensions.ForkThicknessCm, AutoForkOpeningBottomClearanceCm);
 			AutoPickupStatus=FString::Printf(TEXT("height target %.1fcm outside stroke 0..%.1f; RGB-D remeasure %d/3"), LastHeightTargetLiftCm, RequiredLiftStrokeCm, InvalidHeightRangeVisionFrames);
 			if (InvalidHeightRangeVisionFrames >= 3) CancelAutoPickup(TEXT("measured opening height is outside physical lift stroke on three distinct RGB-D frames"), true);
 			return;
 		}
-		if (FMath::Abs(LateralError) > Dimensions.ForkSideShiftCm) { SetAutoPickupState(EAutoPickupState::Approaching, TEXT("포크 좌우 행정을 초과 — 차체 접근·방향 정렬로 복귀")); return; }
-		if (LiftCm + LiftCorrection < -AutoVerticalToleranceCm || LiftCm + LiftCorrection > RequiredLiftStrokeCm + AutoVerticalToleranceCm) { CancelAutoPickup(TEXT("포크 인양 범위를 벗어남 — 수동 높이 조정 필요"), true); return; }
-		AutoSideShiftInput = FMath::IsNearlyZero(LateralError, 1.2f) ? 0.f : FMath::Sign(LateralError) * .7f;
+		// Height can be corrected with the chassis stopped even when lateral or
+		// heading alignment will later require a vehicle manoeuvre. Previously
+		// those branches returned before the lift command, leaving the tines below
+		// a correctly measured shelf opening indefinitely.
+		LiftCorrection = LastHeightTargetLiftCm - LiftCm;
+		if (FMath::Abs(LiftCorrection) > AutoVerticalToleranceCm)
+		{
+			AutoLiftInput = FMath::Sign(LiftCorrection) * .15f;
+			AlignmentStableFrames = 0; LastStableAlignmentVisionFrame = -1;
+			AutoPickupStatus = FString::Printf(TEXT("RGB-D 높이 정렬: 현재 %.1f / 목표 %.1fcm"), LiftCm, LastHeightTargetLiftCm);
+			if (bNewHeightSensorDecision) UE_LOG(LogTemp, Log, TEXT("[R16HD_HEIGHT_COMMAND] attempt=%d target=%d analysis=%d lift=%.2f targetLift=%.2f correction=%.2f input=%.2f"), AutoPickupAttemptId, LockedTargetId, LastVisionFrameNumber, LiftCm, LastHeightTargetLiftCm, LiftCorrection, AutoLiftInput);
+			return;
+		}
+		if (DirectionErrorDeg > AutoDirectionToleranceDeg) { SetAutoPickupState(EAutoPickupState::Approaching, TEXT("높이 확인 후 차체 방향 재정렬")); return; }
+		// Use each measured aperture and the actual tine centres, rather than
+		// requiring the midpoint to be within an arbitrary 1.2 cm.
+		const FTransform ClearanceFrame = ForkCarriage->GetComponentTransform();
+		const float TineY0 = ClearanceFrame.InverseTransformPosition(LeftForkCollision->GetComponentLocation()).Y;
+		const float TineY1 = ClearanceFrame.InverseTransformPosition(RightForkCollision->GetComponentLocation()).Y;
+		const bool bLeftFirst = ControlDetection.LeftOpeningCenterInForkCm.Y <= ControlDetection.RightOpeningCenterInForkCm.Y;
+		const float OpeningY0 = bLeftFirst ? ControlDetection.LeftOpeningCenterInForkCm.Y : ControlDetection.RightOpeningCenterInForkCm.Y;
+		const float OpeningY1 = bLeftFirst ? ControlDetection.RightOpeningCenterInForkCm.Y : ControlDetection.LeftOpeningCenterInForkCm.Y;
+		const float OpeningW0 = bLeftFirst ? ControlDetection.LeftMeasuredOpeningWidthCm : ControlDetection.RightMeasuredOpeningWidthCm;
+		const float OpeningW1 = bLeftFirst ? ControlDetection.RightMeasuredOpeningWidthCm : ControlDetection.LeftMeasuredOpeningWidthCm;
+		const float Margin0 = OpeningW0 * .5f - Dimensions.ForkWidthCm * .5f - AutoForkOpeningSideClearanceCm - FMath::Abs(FMath::Min(TineY0, TineY1) - OpeningY0);
+		const float Margin1 = OpeningW1 * .5f - Dimensions.ForkWidthCm * .5f - AutoForkOpeningSideClearanceCm - FMath::Abs(FMath::Max(TineY0, TineY1) - OpeningY1);
+		const bool bBothTinesFit = OpeningW0 > 0.f && OpeningW1 > 0.f && Margin0 >= 0.f && Margin1 >= 0.f;
+		if (!bBothTinesFit && FMath::Abs(LateralError) > Dimensions.ForkSideShiftCm) { SetAutoPickupState(EAutoPickupState::Approaching, TEXT("포크 좌우 행정을 초과 — 차체 접근·방향 정렬로 복귀")); return; }
+		// The physical-stroke decision above is authoritative.  The merged
+		// controller used to repeat a camera-local correction here as if it were
+		// an absolute lift stroke, which rejected a reachable target before E/Q
+		// could move.  Drive E/Q from the already-validated absolute target.
+		LiftCorrection = LastHeightTargetLiftCm - LiftCm;
+		AutoSideShiftInput = bBothTinesFit ? 0.f : FMath::Sign(LateralError) * .7f;
 		AutoLiftInput = FMath::IsNearlyZero(LiftCorrection, AutoVerticalToleranceCm) ? 0.f : FMath::Sign(LiftCorrection) * .15f;
-		if (FMath::Abs(LateralError) <= 1.2f && FMath::Abs(LiftCorrection) <= AutoVerticalToleranceCm) { if (LastStableAlignmentVisionFrame != LastVisionFrameNumber) { ++AlignmentStableFrames; LastStableAlignmentVisionFrame = LastVisionFrameNumber; } } else { AlignmentStableFrames = 0; LastStableAlignmentVisionFrame = -1; }
-		AutoPickupStatus = FString::Printf(TEXT("정렬 중 — 포크기준 좌우 %.1fcm, 높이 %.1fcm, 방향 %.1fdeg"), LateralError, LiftCorrection, DirectionErrorDeg);
+		if (bBothTinesFit && FMath::Abs(LiftCorrection) <= AutoVerticalToleranceCm) { if (LastStableAlignmentVisionFrame != LastVisionFrameNumber) { ++AlignmentStableFrames; LastStableAlignmentVisionFrame = LastVisionFrameNumber; } } else { AlignmentStableFrames = 0; LastStableAlignmentVisionFrame = -1; }
+		AutoPickupStatus = FString::Printf(TEXT("삽입 대기: 안정 %d/3, 좌우 %.1fcm, 포크 여유 %.1f/%.1fcm, 높이 %.1fcm, 방향 %.1fdeg"), AlignmentStableFrames, LateralError, Margin0, Margin1, LiftCorrection, DirectionErrorDeg);
+		if (bNewHeightSensorDecision) UE_LOG(LogTemp, Log, TEXT("[R16HD_INSERT_GATE] attempt=%d target=%d sensor=%d analysis=%d stable=%d/3 lateral=%.2f lift=%.2f yaw=%.2f reason=%s"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, AlignmentStableFrames, LateralError, LiftCorrection, DirectionErrorDeg, AlignmentStableFrames < 3 ? TEXT("alignment not stable") : TEXT("checking both forks and path"));
 		if (AlignmentStableFrames >= 3)
 		{
-			AutoSideShiftInput = AutoLiftInput = 0.f; LockedOpeningDetection = OpeningDetection;
-			if (bPreApproachHeightAlignment)
+			// After the pre-approach alignment has completed, retain the present R/F
+			// position and insert by moving the complete chassis slowly forward.
+			// This keeps both physical tine collision shapes and pallet contact in
+			// the same sweep path; no attachment or collision bypass is used.
+			if (bFresh)
 			{
-				bPreApproachHeightAlignment = false;
-				SetAutoPickupState(EAutoPickupState::Approaching, TEXT("포크 높이·좌우 사전 정렬 안정 — 차체 접근 시작")); return;
+				// The midpoint alone cannot prove that both tines fit through their
+				// respective openings.  Check each measured opening in the current
+				// carriage frame, including its lateral clearance.
+				const FTransform ForkFrame = ForkCarriage->GetComponentTransform();
+				const float ForkA = ForkFrame.InverseTransformPosition(LeftForkCollision->GetComponentLocation()).Y;
+				const float ForkB = ForkFrame.InverseTransformPosition(RightForkCollision->GetComponentLocation()).Y;
+				const bool bOpeningAIsLower = ControlDetection.LeftOpeningCenterInForkCm.Y <= ControlDetection.RightOpeningCenterInForkCm.Y;
+				const float OpeningA = bOpeningAIsLower ? ControlDetection.LeftOpeningCenterInForkCm.Y : ControlDetection.RightOpeningCenterInForkCm.Y;
+				const float OpeningB = bOpeningAIsLower ? ControlDetection.RightOpeningCenterInForkCm.Y : ControlDetection.LeftOpeningCenterInForkCm.Y;
+				const float WidthA = bOpeningAIsLower ? ControlDetection.LeftMeasuredOpeningWidthCm : ControlDetection.RightMeasuredOpeningWidthCm;
+				const float WidthB = bOpeningAIsLower ? ControlDetection.RightMeasuredOpeningWidthCm : ControlDetection.LeftMeasuredOpeningWidthCm;
+				const float NeededA = Dimensions.ForkWidthCm * .5f + AutoForkOpeningSideClearanceCm + FMath::Abs(FMath::Min(ForkA, ForkB) - OpeningA);
+				const float NeededB = Dimensions.ForkWidthCm * .5f + AutoForkOpeningSideClearanceCm + FMath::Abs(FMath::Max(ForkA, ForkB) - OpeningB);
+				if (!bFresh || WidthA <= 0.f || WidthB <= 0.f || WidthA * .5f < NeededA || WidthB * .5f < NeededB)
+				{
+					AutoPickupStatus = FString::Printf(TEXT("hold: both fork clearances need fresh RGB-D (opening %.1f/%.1f cm, required %.1f/%.1f cm)"), WidthA, WidthB, 2.f * NeededA, 2.f * NeededB);
+					if (bNewHeightSensorDecision) UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_GATE] attempt=%d target=%d sensor=%d analysis=%d reason=fork-clearance opening=%.2f/%.2f required=%.2f/%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, WidthA, WidthB, 2.f*NeededA, 2.f*NeededB);
+					return;
+				}
+				float ChassisTipToFront, ChassisRemainingAdvance, ChassisReachRemaining, ChassisAdvancePlan, ChassisVerifiedLateral, ChassisVerifiedLift;
+				if (!ComputeAutoInsertionGeometry(ControlDetection, ChassisTipToFront, ChassisRemainingAdvance, ChassisReachRemaining, ChassisAdvancePlan, ChassisVerifiedLateral, ChassisVerifiedLift))
+				{
+					CancelAutoPickup(TEXT("final chassis insertion geometry is not measured"), true);
+					return;
+				}
+				const float VerifiedInsertionDepthCm = FMath::Max(AutoRequiredInsertionCm, Dimensions.ForkLengthCm - 10.f);
+				AutoRequiredForkAdvanceCm = FMath::Max(0.f, ChassisTipToFront + VerifiedInsertionDepthCm);
+				if (!AutoPickupSelectedPallet.IsValid())
+				{
+					AutoPickupStatus = TEXT("hold: select the target pallet before verifying the insertion path");
+					return;
+				}
+				const FVector PlannedDelta = GetActorForwardVector().GetSafeNormal2D() * AutoRequiredForkAdvanceCm;
+				FHitResult PlannedHit;
+				if (SweepForkliftBody(PlannedDelta, TEXT("auto insertion planned body path"), PlannedHit) ||
+					IsForkAxisMotionBlockedByFixedObstacle(PlannedDelta, TEXT("auto insertion planned fork path")))
+				{
+					AutoPickupStatus = FString::Printf(TEXT("hold: planned straight insertion path blocked by %s"), *GetNameSafe(PlannedHit.GetActor()));
+					if (bNewHeightSensorDecision) UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_GATE] attempt=%d target=%d sensor=%d analysis=%d reason=path-blocked actor=%s travel=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, *GetNameSafe(PlannedHit.GetActor()), AutoRequiredForkAdvanceCm);
+					return;
+				}
+				AutoRequiredForwardTravelCm = AutoRequiredForkAdvanceCm;
+				AutoMaximumForwardTravelCm = AutoRequiredForwardTravelCm + 1.f;
+				AutoInsertionStartLocation = GetActorLocation();
+				AutoInsertionStartForward = GetActorForwardVector().GetSafeNormal2D();
+				AutoInsertionTargetStartLocation = AutoPickupSelectedPallet->GetActorLocation();
+				AutoInsertionPlanTimeoutSeconds = FMath::Max(10.f, AutoRequiredForwardTravelCm / 1.f + 10.f);
+				AutoInsertionInitialGapCm = ChassisTipToFront;
+				AutoInsertionLastObservedTravelCm = 0.f;
+				AutoInsertionLastObservedTime = ControlDetection.TimestampSeconds;
+				AutoInsertionLastProgressTime = GetWorld()->GetTimeSeconds();
+				AutoInsertionProgressCm = 0.f;
+				AutoInsertionConflictStartTime = -BIG_NUMBER;
+				AutoInsertionHeightUnavailableStartTime = -BIG_NUMBER;
+				AutoInsertionHeightUnavailableAnalysisFrame = -1;
+				AutoInsertionConflictAnalysisFrame = -1;
+				AutoInsertionConflictFrames = 0;
+				LockedOpeningDetection = ControlDetection;
+				const FTransform VerifiedForkFrame = ForkCarriage->GetComponentTransform();
+				AutoInsertionOpeningWorld[0] = VerifiedForkFrame.TransformPosition(ControlDetection.LeftOpeningCenterInForkCm);
+				AutoInsertionOpeningWorld[1] = VerifiedForkFrame.TransformPosition(ControlDetection.RightOpeningCenterInForkCm);
+				AutoInsertionOpeningUp = VerifiedForkFrame.GetUnitAxis(EAxis::Z);
+				AutoInsertionOpeningHeight[0] = ControlDetection.LeftMeasuredOpeningHeightCm;
+				AutoInsertionOpeningHeight[1] = ControlDetection.RightMeasuredOpeningHeightCm;
+				AutoInsertionOpeningWidth[0] = ControlDetection.LeftMeasuredOpeningWidthCm;
+				AutoInsertionOpeningWidth[1] = ControlDetection.RightMeasuredOpeningWidthCm;
+				AutoInsertionStartLiftCm = LiftCm;
+				AutoInsertionStartSideShiftCm = SideShiftCm;
+				AutoInsertionBaselineLateralCm = ChassisVerifiedLateral;
+				bAutoInsertionOcclusionConfirmed = false;
+				AutoInsertionStartReachCm = ReachCm;
+				AutoReachTargetCm = ReachCm;
+				AutoSideShiftInput = AutoLiftInput = AutoReachInput = 0.f;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] insertion attempt=%d target=%d sensor=%d analysis=%d time=%.3f tipToFront=%.2f travel=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, GetWorld()->GetTimeSeconds(), ChassisTipToFront, AutoRequiredForwardTravelCm);
+				SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("RGB-D aligned; validated straight path %.1fcm, up to 8cm/s, R/F held"), AutoRequiredForwardTravelCm));
+				return;
 			}
-			float ForkTipToPalletFrontCm, ReachNeededCm, ReachAvailableCm, ChassisNeeded, VerifiedLateral, VerifiedLift;
-			if (!ComputeAutoInsertionGeometry(LockedOpeningDetection, ForkTipToPalletFrontCm, ReachNeededCm, ReachAvailableCm, ChassisNeeded, VerifiedLateral, VerifiedLift)) { CancelAutoPickup(TEXT("삽입 전 최종 기하 검증 실패"), true); return; }
-			if (ReachNeededCm > ReachAvailableCm + AutoChassisApproachToleranceCm)
-			{
-				SetAutoPickupState(EAutoPickupState::Approaching, FString::Printf(TEXT("R/F 잔여 %.1fcm < 필요 %.1fcm — 차체 %.1fcm 추가 접근"), ReachAvailableCm, ReachNeededCm, ReachNeededCm-ReachAvailableCm)); return;
-			}
-			AutoRequiredForkAdvanceCm = ReachNeededCm;
-			AutoReachTargetCm = FMath::Clamp(ReachCm + ReachNeededCm, 0.f, Dimensions.ReachTravelCm);
-			AutoInsertionStartReachCm = ReachCm;
-			AutoRequiredForwardTravelCm = ReachNeededCm;
-			AutoMaximumForwardTravelCm = FMath::Min(ReachAvailableCm, FMath::Max(ReachNeededCm, ForkTipToPalletFrontCm + AutoMaximumInsertionCm));
-			SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("정렬 완료 — 차체 정지, R/F %.1fcm 전진 후 물리 인양"), ReachNeededCm));
+			AutoPickupStatus = TEXT("hold: fresh RGB-D required to validate the straight insertion path");
+			return;
 		}
-		if (AutoPickupStateElapsed > 6.f) CancelAutoPickup(TEXT("인양·좌우 정렬이 안정화되지 않음"), true); return;
+		// Alignment may intentionally wait through short RGB-D dropouts.  The
+		// recovery timer above owns loss handling; this is only a final actuator
+		// safety ceiling, not a six-second observation deadline.
+		if (AutoPickupStateElapsed > 20.f) CancelAutoPickup(TEXT("인양·좌우 정렬이 장시간 안정화되지 않음"), true); return;
 	}
 	if (AutoPickupState == EAutoPickupState::Inserting)
 	{
+	{
+		// Chassis insertion: R/F remains fixed.  The vehicle sweep is therefore
+		// the real contact path of the forks and dynamic pallet.
+		AutoReachInput = 0.f;
+		AutoSteerInput = 0.f;
+		const float ChassisTravel = FMath::Max(0.f, FVector::DotProduct(GetActorLocation() - AutoInsertionStartLocation, AutoInsertionStartForward));
+		LastAutoInsertionTravelCm = ChassisTravel;
+		const bool bInsertionControlGeometry = bHasControlGeometry;
+		const float InsertionNow = GetWorld()->GetTimeSeconds();
+		if (ChassisTravel >= AutoInsertionProgressCm + .5f) { AutoInsertionProgressCm = ChassisTravel; AutoInsertionLastProgressTime = InsertionNow; }
+		if (bFresh && !bAutoInsertionOcclusionConfirmed) { AutoInsertionLastObservedTravelCm = ChassisTravel; AutoInsertionLastObservedTime = ControlDetection.TimestampSeconds; }
+		const float HeadingCos = FVector::DotProduct(AutoInsertionStartForward, GetActorForwardVector().GetSafeNormal2D());
+		const bool bHeadingSafe = HeadingCos >= FMath::Cos(FMath::DegreesToRadians(2.f));
+		const FVector InsertionRight(-AutoInsertionStartForward.Y, AutoInsertionStartForward.X, 0.f);
+		const float CrossTrackError = FVector::DotProduct(GetActorLocation() - AutoInsertionStartLocation, InsertionRight);
+		const bool bCrossTrackSafe = FMath::Abs(CrossTrackError) <= 2.f;
+		const bool bForkAxesHeld = FMath::Abs(LiftCm - AutoInsertionStartLiftCm) <= .1f && FMath::Abs(SideShiftCm - AutoInsertionStartSideShiftCm) <= .1f && FMath::Abs(ReachCm - AutoInsertionStartReachCm) <= .1f;
+		const bool bTargetStationary = AutoPickupSelectedPallet.IsValid() && FVector::Dist(AutoPickupSelectedPallet->GetActorLocation(), AutoInsertionTargetStartLocation) <= 3.f;
+		const bool bRecentBlock = bImpactSafetyStopActive || (LastCollisionHit.bBlockingHit && InsertionNow <= LastCollisionHitExpireTime);
+		// Verify that a visible fork mesh actually intersects an observation ray.
+		// Its world-space bounds are conservative, so this is an occlusion
+		// candidate rather than proof of a clear path; distance/time/collision
+		// gates below bound any unobserved movement.
+		const auto ForkOccludes = [this](const FVector& TargetWorld)
+		{
+			if (!PalletSensorCapture || bSensorOcclusionDiagnosticHideForks) return false;
+			const FVector Start = PalletSensorCapture->GetComponentLocation();
+			const FVector Direction = TargetWorld - Start;
+			if (Direction.IsNearlyZero()) return false;
+			for (const UPrimitiveComponent* Part : {static_cast<const UPrimitiveComponent*>(LeftForkVisual.Get()), static_cast<const UPrimitiveComponent*>(RightForkVisual.Get())})
+			{
+				if (Part && Part->IsVisible() && FMath::LineBoxIntersection(Part->Bounds.GetBox(), Start, TargetWorld, Direction)) return true;
+			}
+			return false;
+		};
+		const bool bForkBlocksObservation = bLockedTargetWorldValid && (ForkOccludes(LockedTargetLeftWorld) || ForkOccludes(LockedTargetRightWorld));
+		const float BlindTravel = ChassisTravel - AutoInsertionLastObservedTravelCm;
+		const float BlindAge = InsertionNow - AutoInsertionLastObservedTime;
+		// Once both forks, target identity and the complete straight path have
+		// been verified, carry that bounded plan through the entry approach as
+		// well as actual fork occlusion.  A stale image cannot change the plan.
+		const bool bExpectedForkOcclusion = !bFresh && bHeadingSafe && bCrossTrackSafe && bTargetStationary && !bRecentBlock &&
+			AutoPickupStateElapsed <= AutoInsertionPlanTimeoutSeconds && InsertionNow - AutoInsertionLastProgressTime <= 3.f &&
+			ChassisTravel <= AutoMaximumForwardTravelCm;
+		const float ProgressAge = InsertionNow - AutoInsertionLastProgressTime;
+		if (!bHeadingSafe || !bCrossTrackSafe || !bForkAxesHeld || !bTargetStationary || bRecentBlock ||
+			AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds || ProgressAge > 3.f || ChassisTravel > AutoMaximumForwardTravelCm)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d travel=%.2f goal=%.2f remaining=%.2f elapsed=%.2f timeout=%.2f progressAge=%.2f headingDeg=%.2f lateral=%.2f targetMove=%.2f collision=%d fresh=%d forkOcclusion=%d blind=%.2f/%.2f"),
+				AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm,
+				FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel), AutoPickupStateElapsed, AutoInsertionPlanTimeoutSeconds, ProgressAge,
+				FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(HeadingCos, -1.f, 1.f))), CrossTrackError,
+				AutoPickupSelectedPallet.IsValid() ? FVector::Dist(AutoPickupSelectedPallet->GetActorLocation(), AutoInsertionTargetStartLocation) : -1.f,
+				bRecentBlock, bFresh, bForkBlocksObservation, BlindTravel, BlindAge);
+			const TCHAR* Reason = !bHeadingSafe ? TEXT("삽입 중 방향 이탈") : !bCrossTrackSafe ? TEXT("삽입 중 좌우 경로 이탈") : !bForkAxesHeld ? TEXT("삽입 중 포크 축 위치 변경") :
+				!bTargetStationary ? TEXT("삽입 중 대상 이동 또는 대상 없음") : bRecentBlock ? TEXT("삽입 중 충돌 감지") :
+				ProgressAge > 3.f ? TEXT("삽입 중 실제 전진 정체") : AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds ? TEXT("삽입 계획 시간 초과") : TEXT("삽입 계획 거리 초과");
+			CancelAutoPickup(Reason, true);
+			return;
+		}
+		if (!bInsertionControlGeometry && !bExpectedForkOcclusion)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d reason=observation-unavailable travel=%.2f goal=%.2f forkOcclusion=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm, bForkBlocksObservation);
+			bResumeAlignmentAfterTracking = true;
+			SetAutoPickupState(EAutoPickupState::Approaching, TEXT("insertion observation unavailable or bounded occlusion limit reached; hold and reacquire"));
+			return;
+		}
+		if (AutoInsertionHeightUnavailableStartTime > -BIG_NUMBER * .5f && !bFresh)
+		{
+			AutoInsertionLastProgressTime = InsertionNow;
+			AutoPickupStatus = TEXT("삽입 정지: 높이 유효성 재확인 대기");
+			if (InsertionNow - AutoInsertionHeightUnavailableStartTime > 2.f) CancelAutoPickup(TEXT("삽입 높이 유효성 확인 실패"), true);
+			return;
+		}
+		if (AutoInsertionConflictStartTime > -BIG_NUMBER * .5f && !bFresh)
+		{
+			AutoInsertionLastProgressTime = InsertionNow;
+			AutoPickupStatus = TEXT("삽입 일시 정지: 상충된 RGB-D 관측 재확인 대기");
+			if (InsertionNow - AutoInsertionConflictStartTime > 2.f) CancelAutoPickup(TEXT("삽입 관측 불일치 재확인 실패"), true);
+			return;
+		}
+		if (bInsertionControlGeometry && !bAutoInsertionOcclusionConfirmed)
+		{
+			float TipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection;
+			bool bHeightTargetValid = false;
+			const bool bGeometryValid = ComputeAutoInsertionGeometry(ControlDetection, TipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection, &bHeightTargetValid);
+			const FTransform InsertionForkFrame = ForkCarriage ? ForkCarriage->GetComponentTransform() : FTransform::Identity;
+			const float ForkY0 = LeftForkCollision ? InsertionForkFrame.InverseTransformPosition(LeftForkCollision->GetComponentLocation()).Y : 0.f;
+			const float ForkY1 = RightForkCollision ? InsertionForkFrame.InverseTransformPosition(RightForkCollision->GetComponentLocation()).Y : 0.f;
+			const bool bOpeningLeftFirst = ControlDetection.LeftOpeningCenterInForkCm.Y <= ControlDetection.RightOpeningCenterInForkCm.Y;
+			const float ObsY0 = bOpeningLeftFirst ? ControlDetection.LeftOpeningCenterInForkCm.Y : ControlDetection.RightOpeningCenterInForkCm.Y;
+			const float ObsY1 = bOpeningLeftFirst ? ControlDetection.RightOpeningCenterInForkCm.Y : ControlDetection.LeftOpeningCenterInForkCm.Y;
+			const float ObsW0 = bOpeningLeftFirst ? ControlDetection.LeftMeasuredOpeningWidthCm : ControlDetection.RightMeasuredOpeningWidthCm;
+			const float ObsW1 = bOpeningLeftFirst ? ControlDetection.RightMeasuredOpeningWidthCm : ControlDetection.LeftMeasuredOpeningWidthCm;
+			const float ForkMargin0 = ObsW0*.5f - Dimensions.ForkWidthCm*.5f - AutoForkOpeningSideClearanceCm - FMath::Abs(FMath::Min(ForkY0,ForkY1)-ObsY0);
+			const float ForkMargin1 = ObsW1*.5f - Dimensions.ForkWidthCm*.5f - AutoForkOpeningSideClearanceCm - FMath::Abs(FMath::Max(ForkY0,ForkY1)-ObsY1);
+			const bool bCurrentTinesFit = ObsW0 > 0.f && ObsW1 > 0.f && ForkMargin0 >= 0.f && ForkMargin1 >= 0.f;
+			bool bVerifiedOccludedHeight = false;
+			if (bGeometryValid && !bHeightTargetValid && PalletSensorCapture && ForkCarriage &&
+				ChassisTravel >= FMath::Max(0.f, AutoInsertionInitialGapCm) &&
+				FMath::Abs(LiftCm - AutoInsertionStartLiftCm) <= .1f &&
+				FMath::Abs(SideShiftCm - AutoInsertionStartSideShiftCm) <= .1f &&
+				FMath::Abs(ReachCm - AutoInsertionStartReachCm) <= .1f &&
+				FMath::Abs(LateralError - AutoInsertionBaselineLateralCm) <= AutoForkOpeningSideClearanceCm + 1.f)
+			{
+				// Compare observed vertical bounds with the immutable pre-entry RGB-D
+				// boundaries.  A shorter box is partial only if actual fork collision
+				// geometry intersects a capture ray to the missing opening area.
+				const FTransform CurrentForkFrame = ForkCarriage->GetComponentTransform();
+				const FVector Centers[2] = {CurrentForkFrame.TransformPosition(ControlDetection.LeftOpeningCenterInForkCm), CurrentForkFrame.TransformPosition(ControlDetection.RightOpeningCenterInForkCm)};
+				const float Heights[2] = {ControlDetection.LeftMeasuredOpeningHeightCm, ControlDetection.RightMeasuredOpeningHeightCm};
+				const FVector OpeningRight = FVector::CrossProduct(AutoInsertionOpeningUp, AutoInsertionStartForward).GetSafeNormal();
+				bool bBoundsConsistent = true, bSawTruncation = false, bAllTruncationsOccluded = true;
+				for (int32 Index = 0; Index < 2; ++Index)
+				{
+					const float OriginalHeight = AutoInsertionOpeningHeight[Index];
+					const float ObservedHeight = Heights[Index];
+					const float CentreDelta = FVector::DotProduct(Centers[Index] - AutoInsertionOpeningWorld[Index], AutoInsertionOpeningUp);
+					if (OriginalHeight <= 1.f || ObservedHeight <= 1.f || AutoInsertionOpeningWidth[Index] <= 1.f ||
+						FMath::Abs(FVector::DotProduct(Centers[Index] - AutoInsertionOpeningWorld[Index], OpeningRight)) > AutoInsertionOpeningWidth[Index] * .5f)
+					{ bBoundsConsistent = false; break; }
+					const float Bottom = CentreDelta - ObservedHeight * .5f, Top = CentreDelta + ObservedHeight * .5f;
+					if (Bottom < -OriginalHeight * .5f - 1.f || Top > OriginalHeight * .5f + 1.f) { bBoundsConsistent = false; break; }
+					const bool bTruncated = ObservedHeight + 1.f < OriginalHeight;
+					if (!bTruncated) continue;
+					bSawTruncation = true;
+					bool bMissingAreaOccluded = false;
+					FCollisionQueryParams Params(SCENE_QUERY_STAT(AutoInsertionOpeningOcclusion), false);
+					for (int32 Row = 0; Row < 5 && !bMissingAreaOccluded; ++Row)
+					{
+						const float Z = OriginalHeight * (static_cast<float>(Row) / 4.f - .5f);
+						if (Z >= Bottom && Z <= Top) continue;
+						for (int32 Col = -1; Col <= 1 && !bMissingAreaOccluded; ++Col)
+						{
+							const FVector End = AutoInsertionOpeningWorld[Index] + AutoInsertionOpeningUp * Z + OpeningRight * (AutoInsertionOpeningWidth[Index] * .3f * Col);
+							FHitResult Hit;
+							for (UBoxComponent* Fork : {LeftForkCollision.Get(), RightForkCollision.Get()})
+								if (Fork && Fork->LineTraceComponent(Hit, DepthFrameCameraTransform.GetLocation(), End, Params)) { bMissingAreaOccluded = true; break; }
+						}
+					}
+					bAllTruncationsOccluded &= bMissingAreaOccluded;
+				}
+				bVerifiedOccludedHeight = bBoundsConsistent && bSawTruncation && bAllTruncationsOccluded;
+				if (bVerifiedOccludedHeight) bAutoInsertionOcclusionConfirmed = true;
+				if (bVerifiedOccludedHeight && AutoInsertionHeightUnavailableAnalysisFrame != LastVisionFrameNumber)
+				{
+					AutoInsertionHeightUnavailableAnalysisFrame = LastVisionFrameNumber;
+					UE_LOG(LogTemp, Log, TEXT("[R16HD_INSERT_OCCLUSION] target=%d analysis=%d originalHeight=%.2f/%.2f observedHeight=%.2f/%.2f travel=%.2f remaining=%.2f"), LockedTargetId, LastVisionFrameNumber, AutoInsertionOpeningHeight[0], AutoInsertionOpeningHeight[1], Heights[0], Heights[1], ChassisTravel, FMath::Max(0.f, AutoRequiredForwardTravelCm-ChassisTravel));
+				}
+			}
+			if (!bGeometryValid || (!bHeightTargetValid && !bVerifiedOccludedHeight))
+			{
+				if (AutoInsertionHeightUnavailableStartTime <= -BIG_NUMBER * .5f) AutoInsertionHeightUnavailableStartTime = InsertionNow;
+				AutoInsertionLastProgressTime = InsertionNow;
+				if (AutoInsertionHeightUnavailableAnalysisFrame != LastVisionFrameNumber)
+				{
+					AutoInsertionHeightUnavailableAnalysisFrame = LastVisionFrameNumber;
+					float MinTop, MaxTop, CurrentTop, TargetStroke;
+					const bool bHeightMeasured = ComputeOpeningHeightAlignment(ControlDetection, MinTop, MaxTop, CurrentTop, TargetStroke);
+					const TCHAR* HeightReason = !bHeightMeasured ? TEXT("height-unmeasured") : MinTop > MaxTop ? TEXT("opening-interval-empty") : TEXT("lift-stroke-no-intersection");
+					UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_HEIGHT] attempt=%d target=%d capture=%d analysis=%d reason=%s allowed=%.2f..%.2f forkTop=%.2f lift=%.2f stroke=0..%.2f travel=%.2f remaining=%.2f"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, HeightReason, MinTop, MaxTop, CurrentTop, LiftCm, RequiredLiftStrokeCm, ChassisTravel, FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel));
+				}
+				AutoPickupStatus = TEXT("삽입 정지: 새 높이 측정 또는 도달 가능 구간 확인 대기");
+				if (InsertionNow - AutoInsertionHeightUnavailableStartTime > 2.f) CancelAutoPickup(TEXT("삽입 높이 유효성 확인 실패"), true);
+				return;
+			}
+			AutoInsertionHeightUnavailableStartTime = -BIG_NUMBER;
+			if (!bVerifiedOccludedHeight) AutoInsertionHeightUnavailableAnalysisFrame = -1;
+			if (!bGeometryValid || (!bVerifiedOccludedHeight && !bCurrentTinesFit) || (!bVerifiedOccludedHeight && FMath::Abs(LiftCorrection) > AutoVerticalToleranceCm * 2.f))
+			{
+				if (AutoInsertionConflictStartTime <= -BIG_NUMBER * .5f) AutoInsertionConflictStartTime = InsertionNow;
+				AutoInsertionLastProgressTime = InsertionNow;
+				if (AutoInsertionConflictAnalysisFrame != LastVisionFrameNumber)
+				{
+					AutoInsertionConflictAnalysisFrame = LastVisionFrameNumber;
+					++AutoInsertionConflictFrames;
+					UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_CONFLICT] attempt=%d target=%d capture=%d analysis=%d geometry=%d lateral=%.2f baseline=%.2f margins=%.2f/%.2f lift=%.2f limit=%.2f travel=%.2f remaining=%.2f frames=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, bGeometryValid, LateralError, AutoInsertionBaselineLateralCm, ForkMargin0, ForkMargin1, LiftCorrection, AutoVerticalToleranceCm * 2.f, ChassisTravel, FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel), AutoInsertionConflictFrames);
+				}
+				AutoPickupStatus = TEXT("삽입 일시 정지: 새 RGB-D 측정이 경로와 불일치, 재확인 중");
+				if (AutoInsertionConflictFrames >= 2 || InsertionNow - AutoInsertionConflictStartTime > 2.f)
+				{
+					if (ChassisTravel < FMath::Max(0.f, AutoInsertionInitialGapCm) && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid())
+					{
+						++AutoPickupRecoveryBackoutAttempts; bDetectionBackoutAttempted = bDetectionBackoutActive = bDetectionBackoutReacquiringLockedTarget = true;
+						DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+						TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
+						OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
+						UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] insertion-conflict attempt=%d target=%d retry=%d/2 travel=%.2f entryGap=%.2f"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, ChassisTravel, AutoInsertionInitialGapCm);
+						SetAutoPickupState(EAutoPickupState::Detecting, TEXT("삽입 전 경로 불일치 — 후방 확인 후 후진·재탐색"));
+					}
+					else CancelAutoPickup(TEXT("삽입 관측이 검증된 경로와 반복 불일치"), true);
+				}
+				return;
+			}
+			if (AutoInsertionConflictStartTime > -BIG_NUMBER * .5f)
+			{
+				if (LastVisionFrameNumber == AutoInsertionConflictAnalysisFrame) return;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_CONFLICT] resolved attempt=%d target=%d analysis=%d travel=%.2f remaining=%.2f"), AutoPickupAttemptId, LockedTargetId, LastVisionFrameNumber, ChassisTravel, FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel));
+				AutoInsertionConflictStartTime = -BIG_NUMBER;
+				AutoInsertionConflictAnalysisFrame = -1;
+				AutoInsertionConflictFrames = 0;
+				AutoInsertionLastProgressTime = InsertionNow;
+			}
+		}
+		// Double the previous insertion command and its 4 cm/s cap; the ordinary
+		// drive path still applies load limits and collision sweeps.
+		const float EffectiveInsertDriveFraction = FMath::Min(4.f * FMath::Clamp(AutoInsertDriveFraction, .001f, .85f), 8.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec));
+		const float RemainingTravelCm = FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel);
+		const float FinalStepFraction = RemainingTravelCm / FMath::Max(.001f, Motion.ForwardSpeedCmPerSec * DeltaSeconds);
+		AutoDriveInput = FMath::Min(EffectiveInsertDriveFraction, FinalStepFraction);
+		// Slow insertion must not look stalled while the
+		// vehicle takes up driveline slack or contacts the pallet face.
+		bLastAutoDriveBlocked = AutoPickupStateElapsed > 4.f && ChassisTravel < .5f;
+		AutoPickupStatus = FString::Printf(TEXT("straight insertion: %.1f / %.1fcm (%s, blind %.1fcm/%.1fs, lateral %.1fcm); R/F %.1fcm"), ChassisTravel, AutoRequiredForwardTravelCm, bAutoInsertionOcclusionConfirmed ? TEXT("confirmed fork occlusion; saved plan") : (bFresh ? TEXT("fresh RGB-D") : (bForkBlocksObservation ? TEXT("fork occlusion") : TEXT("verified entry path"))), BlindTravel, BlindAge, CrossTrackError, ReachCm);
+		if (ChassisTravel >= AutoRequiredForwardTravelCm)
+		{
+			AutoDriveInput = 0.f;
+			AActor* Selected = AutoPickupSelectedPallet.Get();
+			if (!Selected)
+			{
+				CancelAutoPickup(TEXT("insertion reached: selected pallet unavailable; physical lift not started"), true);
+				return;
+			}
+			AutoLiftStartCm = LiftCm;
+			AutoLiftPalletStartZ = Selected->GetActorLocation().Z;
+			SetAutoPickupState(EAutoPickupState::Lifting, TEXT("insertion reached; verifying selected pallet support and rise"));
+		}
+		else if (ChassisTravel > AutoMaximumForwardTravelCm || bLastAutoDriveBlocked || AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds)
+		{
+			CancelAutoPickup(TEXT("slow chassis insertion blocked or timed out"), true);
+		}
+		return;
+	}
+
+	#if 0 // superseded R/F insertion path; retained only as merge history
 		// The chassis stays still here.  R/F alone advances the real fork
 		// collision bodies; the dynamic pallet is not pre-blocked, so its lift
 		// remains a physical contact result rather than an attachment shortcut.
@@ -3149,6 +3911,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			CancelAutoPickup(FString::Printf(TEXT("R/F 삽입 걸림 — 리치 %.1f/%.1fcm, 좌우 %.1fcm, 높이 %.1fcm"), Travel, AutoRequiredForkAdvanceCm, LastAlignmentLateralErrorCm, LastAlignmentLiftCorrectionCm), true);
 		}
 		return;
+	#endif
 	}
 	if (AutoPickupState == EAutoPickupState::Lifting) { AutoLiftInput = AutoLiftSpeedScale; float Rise = 0.f; bLastPhysicalPalletContact = HasPhysicalPalletLift(Rise); LastPhysicalPalletRiseCm = Rise; AutoPickupStatus = bLastPhysicalPalletContact ? TEXT("인양 중 — 파레트 물리 접촉 확인") : TEXT("인양 중 — 파레트 지지 접촉 확인 대기"); if (bLastPhysicalPalletContact) { AutoLiftInput = 0.f; SetAutoPickupState(EAutoPickupState::Complete, FString::Printf(TEXT("파레트 물리 접촉 및 상승 %.1fcm 확인"), Rise)); } else if (LiftCm >= AutoLiftStartCm + AutoTestLiftCm || AutoPickupStateElapsed > 5.f) CancelAutoPickup(TEXT("포크는 상승했으나 파레트 상승을 확인하지 못함"), true); }
 
@@ -3424,7 +4187,7 @@ void AAutomatedForklift::Tick(float Dt)
 	if (bImpactSafetyStopActive)
 	{
 		StopNavigation();
-		CancelAutoPickup(TEXT("충돌 감지: 안전 정지"), true);
+		if (IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("충돌 감지: 안전 정지"), true);
 		DriveInput = SteerInput = LiftInput = ReachInput = SideShiftInput = 0.f;
 		CurrentForwardSpeedCmPerSec = TargetForwardSpeedCmPerSec = CurrentYawRateDegPerSec = 0.f;
 		NavigationStatus = TEXT("충돌 감지: 안전 정지");
@@ -3454,7 +4217,8 @@ void AAutomatedForklift::Tick(float Dt)
 	}
 
 	const bool bAutoMotion = IsAutoPickupMotionActive();
-
+	const bool bPickupFineSteering = AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || (AutoPickupState == EAutoPickupState::Detecting && bDetectionBackoutActive);
+	const bool bAutomatedSteering = bAutoMotion || bNavigationActive;
 	// The restored controller still writes the original command fields.  Prefer
 	// the dedicated automatic channels when present, otherwise consume those
 	// legacy automatic values only while the state machine owns motion.

@@ -1,6 +1,9 @@
 #include "Forklift/ForkliftPlayerController.h"
 #include "Forklift/AutomatedForklift.h"
 #include "Forklift/WoodPallet.h"
+#include "Forklift/Pallet.h"
+#include "EngineUtils.h"
+#include "Engine/StaticMeshActor.h"
 #include "Components/PrimitiveComponent.h"
 #include "Components/BoxComponent.h"
 #include "Engine/World.h"
@@ -20,8 +23,118 @@ void AForkliftPlayerController::SetupInputComponent()
 {
 	Super::SetupInputComponent();
 	InputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &AForkliftPlayerController::ClickAutoPickupButton);
-	InputComponent->BindKey(EKeys::LeftMouseButton, IE_Released, this, &AForkliftPlayerController::EndWoodPalletPlacement);
-	InputComponent->BindKey(EKeys::Escape, IE_Pressed, this, &AForkliftPlayerController::CancelWoodPalletPlacement);
+	InputComponent->BindKey(EKeys::LeftMouseButton, IE_Released, this, &AForkliftPlayerController::ReleaseSelectionMapPointer);
+}
+
+FBox2D AForkliftPlayerController::SelectionMapRect(float Width, float Height)
+{
+	const float Size = FMath::Max(1.f, FMath::Min3(360.f, Width - 40.f, Height - 40.f));
+	const FVector2D Min(Width - Size - 20.f, 20.f);
+	return FBox2D(Min, Min + FVector2D(Size, Size));
+}
+
+FVector2D AForkliftPlayerController::SelectionMapWorldToScreen(const FVector& WorldLocation, float Width, float Height) const
+{
+	const FBox2D Rect = SelectionMapRect(Width, Height);
+	const FVector2D Delta(WorldLocation.X - SelectionMapWorldCenter.X, WorldLocation.Y - SelectionMapWorldCenter.Y);
+	const float Scale = Rect.GetSize().X / FMath::Max(1.f, SelectionMapWorldSpanCm);
+	return Rect.GetCenter() + FVector2D(Delta.Y * Scale, -Delta.X * Scale);
+}
+
+FBox2D AForkliftPlayerController::SelectionCandidateRect(float Width, float Height, int32 Index)
+{
+	const FBox2D Rect = SelectionMapRect(Width, Height);
+	const float Top = Rect.Max.Y + 8.f + Index * 27.f;
+	return FBox2D(FVector2D(Rect.Min.X, Top), FVector2D(Rect.Max.X, Top + 24.f));
+}
+
+void AForkliftPlayerController::ToggleSelectionMap()
+{
+	bSelectionMapVisible = !bSelectionMapVisible;
+	SelectionMapCandidates.Reset();
+	if (bSelectionMapVisible && GetWorld())
+	{
+		FBox Bounds(ForceInit);
+		for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+		{
+			AActor* Actor = *It;
+			if (!Actor->IsA<AStaticMeshActor>() && !Actor->IsA<APallet>() && !Actor->IsA<AWoodPallet>()) continue;
+			FVector Center, Extent; Actor->GetActorBounds(true, Center, Extent);
+			if (Extent.IsNearlyZero() || Extent.X > 50000.f || Extent.Y > 50000.f) continue;
+			Bounds += Center - Extent; Bounds += Center + Extent;
+		}
+		if (Bounds.IsValid)
+		{
+			const FVector Center = Bounds.GetCenter(), Size = Bounds.GetSize();
+			SelectionMapWorldCenter = FVector2D(Center.X, Center.Y);
+			SelectionMapWorldSpanCm = FMath::Max(500.f, FMath::Max(Size.X, Size.Y) * 1.08f);
+			SelectionMapBaseSpanCm = SelectionMapWorldSpanCm;
+		}
+	}
+	UE_LOG(LogTemp, Log, TEXT("[R16HD_SELECTION_MAP] Tab: %s"), bSelectionMapVisible ? TEXT("open") : TEXT("closed"));
+}
+
+bool AForkliftPlayerController::ZoomSelectionMap(float WheelDelta)
+{
+	if (!bSelectionMapVisible || FMath::IsNearlyZero(WheelDelta)) return false;
+	float X, Y; int32 W, H; GetViewportSize(W, H);
+	if (!GetMousePosition(X, Y)) return false;
+	const FBox2D Rect = SelectionMapRect(W, H);
+	const FVector2D Mouse(X, Y);
+	if (!Rect.IsInside(Mouse)) return false;
+	const FVector2D Offset = Mouse - Rect.GetCenter();
+	const float OldSpan = SelectionMapWorldSpanCm;
+	const float NewSpan = FMath::Clamp(OldSpan * FMath::Pow(.8f, WheelDelta), FMath::Min(200.f, SelectionMapBaseSpanCm), SelectionMapBaseSpanCm * 2.f);
+	const float Delta = (OldSpan - NewSpan) / Rect.GetSize().X;
+	SelectionMapWorldCenter += FVector2D(-Offset.Y * Delta, Offset.X * Delta);
+	SelectionMapWorldSpanCm = NewSpan;
+	SelectionMapCandidates.Reset();
+	return true;
+}
+
+void AForkliftPlayerController::ReleaseSelectionMapPointer()
+{
+	if (!bSelectionMapPointerDown) return;
+	bSelectionMapPointerDown = false;
+	float X, Y; int32 W, H; GetViewportSize(W, H);
+	if (!bSelectionMapDragging && bSelectionMapVisible && GetMousePosition(X, Y)) SelectSelectionMapAt(FVector2D(X, Y), W, H);
+	bSelectionMapDragging = false;
+}
+
+void AForkliftPlayerController::SelectSelectionMapAt(const FVector2D& MousePosition, int32 ViewX, int32 ViewY)
+{
+	SelectionMapCandidates.Reset();
+	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
+		AActor* Candidate = *It;
+		if (!Candidate->IsA<APallet>() && !Candidate->IsA<AWoodPallet>()) continue;
+		if (const AWoodPallet* Wood = Cast<AWoodPallet>(Candidate); Wood && Wood->IsPlacementPreview()) continue;
+		FVector Center, Extent; Candidate->GetActorBounds(true, Center, Extent);
+		if (Extent.IsNearlyZero()) continue;
+		const FVector2D A = SelectionMapWorldToScreen(Center + FVector(-Extent.X, -Extent.Y, 0.f), ViewX, ViewY);
+		const FVector2D B = SelectionMapWorldToScreen(Center + FVector(Extent.X, Extent.Y, 0.f), ViewX, ViewY);
+		const FBox2D HitBox(FVector2D(FMath::Min(A.X,B.X)-4.f, FMath::Min(A.Y,B.Y)-4.f), FVector2D(FMath::Max(A.X,B.X)+4.f, FMath::Max(A.Y,B.Y)+4.f));
+		if (HitBox.IsInside(MousePosition)) SelectionMapCandidates.Add(Candidate);
+	}
+	SelectionMapCandidates.Sort([](const TWeakObjectPtr<AActor>& A, const TWeakObjectPtr<AActor>& B) { return A.IsValid() && B.IsValid() && A->GetActorLocation().Z < B->GetActorLocation().Z; });
+	if (SelectionMapCandidates.Num() == 1) { SelectWorkTarget(SelectionMapCandidates[0].Get()); SelectionMapCandidates.Reset(); }
+}
+
+void AForkliftPlayerController::SelectWorkTarget(AActor* Target)
+{
+	if (!Target || (!Target->IsA<APallet>() && !Target->IsA<AWoodPallet>())) return;
+	AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn());
+	if (!Forklift || (Forklift->GetAutoPickupState() > EAutoPickupState::Idle && Forklift->GetAutoPickupState() < EAutoPickupState::Complete))
+	{
+		WoodPalletPlacementStatus = TEXT("작업 중에는 새 대상을 선택할 수 없습니다");
+		return;
+	}
+	if (AWoodPallet* Old = Cast<AWoodPallet>(SelectedWorkTarget.Get())) Old->SetSelectedDebug(false);
+	SelectedWorkTarget = Target;
+	if (AWoodPallet* Wood = Cast<AWoodPallet>(Target)) Wood->SetSelectedDebug(true);
+	const bool bStarted = Forklift->StartNavigationToSelectedPallet(Target);
+	WoodPalletPlacementStatus = bStarted ? FString::Printf(TEXT("선택: %s — 삽입면 앞으로 자동 이동"), *GetNameSafe(Target)) : Forklift->GetNavigationStatus();
+	UE_LOG(LogTemp, Log, TEXT("[R16HD_TARGET_SELECT] actor=%s location=%s"), *GetNameSafe(Target), *Target->GetActorLocation().ToString());
 }
 
 void AForkliftPlayerController::ClickAutoPickupButton()
@@ -29,6 +142,18 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 	float MouseX = 0.f, MouseY = 0.f; int32 ViewX = 0, ViewY = 0;
 	GetViewportSize(ViewX, ViewY);
 	const bool bHasMouse = GetMousePosition(MouseX, MouseY);
+	if (bHasMouse && bSelectionMapVisible)
+	{
+		const FVector2D MousePosition(MouseX, MouseY);
+		for (int32 Index = 0; Index < SelectionMapCandidates.Num(); ++Index)
+		{
+			if (SelectionCandidateRect(ViewX, ViewY, Index).IsInside(MousePosition)) { SelectWorkTarget(SelectionMapCandidates[Index].Get()); SelectionMapCandidates.Reset(); return; }
+		}
+		if (!SelectionMapRect(ViewX, ViewY).IsInside(MousePosition)) return;
+		bSelectionMapPointerDown = true; bSelectionMapDragging = false;
+		SelectionMapPointerStart = SelectionMapPointerPrevious = MousePosition;
+		return;
+	}
 		if (bHasMouse && AAutomatedForklift::NavigationButtonRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
 	{
 		if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn()))
@@ -51,7 +176,7 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 	const bool bInsideWoodButton = bHasMouse && MouseX >= 274.f && MouseX <= 514.f && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_UI] controller=%s viewport=%dx%d mouse=(%.0f,%.0f) valid=%d auto=%d wood=%d pawn=%s"), *GetName(), ViewX, ViewY, MouseX, MouseY, bHasMouse, bInsideAutoButton, bInsideWoodButton, *GetNameSafe(GetPawn()));
 	if (bInsideAutoButton) { if (AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn())) Forklift->NotifyAutoPickupButtonClick(true, FVector2D(MouseX, MouseY)); return; }
-	if (bInsideWoodButton) { if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn())) Forklift->StopNavigation(); BeginOrSelectWoodPallet(); return; }
+	if (bInsideWoodButton) return;
 	if (ActiveWoodPallet) return;
 	if (AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn()))
 	{
@@ -61,7 +186,7 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 			return;
 		}
 	}
-	FHitResult Hit; if (GetHitResultUnderCursorByChannel(UEngineTypes::ConvertToTraceType(ECC_Visibility), false, Hit)) if (AWoodPallet* Pallet = Cast<AWoodPallet>(Hit.GetActor())) { if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn())) Forklift->StopNavigation(); ActiveWoodPallet = Pallet; SavedWoodPalletTransform = Pallet->GetActorTransform(); bWoodPalletIsNew = false; Pallet->SetSelectedDebug(true); Pallet->SetPlacementPreview(true); WoodPalletPlacementStatus = TEXT("목재 파레트 드래그 중"); }
+	FHitResult Hit; if (GetHitResultUnderCursorByChannel(UEngineTypes::ConvertToTraceType(ECC_Visibility), false, Hit)) SelectWorkTarget(Hit.GetActor());
 }
 
 void AForkliftPlayerController::BeginOrSelectWoodPallet()
@@ -78,6 +203,23 @@ void AForkliftPlayerController::BeginOrSelectWoodPallet()
 void AForkliftPlayerController::PlayerTick(float DeltaTime)
 {
 	Super::PlayerTick(DeltaTime); UpdateWoodPalletPlacement();
+	if (bSelectionMapPointerDown && bSelectionMapVisible)
+	{
+		float X, Y; int32 W, H; GetViewportSize(W, H);
+		if (GetMousePosition(X, Y))
+		{
+			const FVector2D Now(X, Y);
+			if (!bSelectionMapDragging && FVector2D::Distance(Now, SelectionMapPointerStart) >= 4.f) bSelectionMapDragging = true;
+			if (bSelectionMapDragging)
+			{
+				const FVector2D Delta = Now - SelectionMapPointerPrevious;
+				const float CmPerPixel = SelectionMapWorldSpanCm / SelectionMapRect(W, H).GetSize().X;
+				SelectionMapWorldCenter += FVector2D(Delta.Y * CmPerPixel, -Delta.X * CmPerPixel);
+				SelectionMapCandidates.Reset();
+			}
+			SelectionMapPointerPrevious = Now;
+		}
+	}
 }
 void AForkliftPlayerController::UpdateWoodPalletPlacement()
 {

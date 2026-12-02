@@ -341,11 +341,16 @@ public:
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Segmentation", meta=(ClampMin="1", ClampMax="32")) int32 VisionMaximumFineRegions = 10;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Segmentation") float VisionOpeningMinimumContrast = .12f;
 	/** Known test-pallet opening geometry. Used only to convert pixel spacing to range; never reads an Actor position. */
-	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningCenterSpacingCm = 60.f;
-	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningWidthCm = 36.f;
-	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningHeightCm = 8.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningCenterSpacingCm = 55.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningWidthCm = 45.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Known pallet") float VisionKnownOpeningHeightCm = 14.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoInsertSpeedScale = .20f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachSpeedScale = .12f;
+	/** Physical chassis motion used by the verified pickup path.  R/F is held at
+	 * its starting position; the truck advances the real fork collision shapes. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="0.1", ClampMax="5.0")) float AutoApproachMaximumSpeedCmPerSec = 5.f;
+	/** Fraction of the normal forward drive command used only after final fork alignment. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="0.1", ClampMax="0.85")) float AutoInsertDriveFraction = .20f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachMaximumSteer = .35f;
 	/** Closed-loop approach steering is intentionally conservative near centre. */
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachLateralDeadbandCm = 2.f;
@@ -353,6 +358,9 @@ public:
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachLateralSteerGain = .025f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachHeadingSteerGain = .40f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachSteerRatePerSecond = .75f;
+	/** Limits only RGB-D approach/alignment; manual steering keeps its own model. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="0.1")) float AutoPrecisionYawRateDegPerSec = 6.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="0.1")) float AutoPrecisionYawAccelerationDegPerSec2 = 12.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachTargetDistanceCm = 150.f;
 	/** Desired remaining distance from the fork tips to the detected pallet front.
 	 * This is distinct from camera-to-pallet distance. */
@@ -365,8 +373,10 @@ public:
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoApproachTimeoutSeconds = 10.f;
 
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoLiftSpeedScale = .25f;
-	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoRequiredInsertionCm = 50.f;
-	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoMaximumInsertionCm = 75.f;
+	/** Requested physical depth after the fork tips cross the pallet front.
+	 * Runtime control also keeps all but 10cm of the real tine length inside. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoRequiredInsertionCm = 105.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoMaximumInsertionCm = 115.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoMaximumApproachTravelCm = 260.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoTestLiftCm = 15.f;
 	/** Pixel target is a calibrated simulation setting for the carriage camera, not an object-coordinate lookup. */
@@ -413,10 +423,11 @@ public:
 	int32 GetDepthInvalidPixelCount() const { return DepthInvalidPixelCount; }
 	int32 GetDepthBelowRangePixelCount() const { return DepthBelowRangePixelCount; }
 	int32 GetDepthAboveRangePixelCount() const { return DepthAboveRangePixelCount; }
-	int32 GetPalletSensorDisplayMode() const { return PalletSensorDisplayMode; }
+	int32 GetPalletSensorDisplayMode() const;
 	bool IsDetailedSensorDiagnostics() const { return bDetailedSensorDiagnostics; }
+	bool IsStatusHudVisible() const;
 	const FString& GetLastRgbReadStatistics() const { return LastRgbReadStatistics; }
-	const FString& GetLastRgbCaptureSettings() const { return LastRgbCaptureSettings; }
+	FString GetLastRgbCaptureSettings() const;
 	const FString& GetRgbExposureDiagnosticStatus() const { return RgbExposureDiagnosticStatus; }
 	bool IsRgbExposureSweepActive() const { return bRgbExposureSweepActive; }
 	bool IsUsingLegacyRgbCaptureProfile() const { return bUseLegacyRgbCaptureProfile; }
@@ -454,6 +465,7 @@ public:
 	void NotifyAutoPickupButtonClick(bool bInsideButton, const FVector2D& ScreenPosition);
 
 	void ToggleAutoPickup();
+	bool StartNavigationToSelectedPallet(AActor* Pallet);
 
 		bool IsNavigationActive() const { return bNavigationActive || RackDropPhase != ERackDropPhase::Idle; }
 	static FBox2D NavigationButtonRect(float Height) { return FBox2D(FVector2D(24.f,Height-154.f),FVector2D(264.f,Height-112.f)); }
@@ -568,6 +580,14 @@ private:
 	int32 ExplorationBlockedGoals = 0;
 	float NavigationTrackingWaitStart = -1.f;
 	bool bNavigationActive = false, bNavigationGoalSet = false, bNavigationGoalIsManual = false;
+	TWeakObjectPtr<AActor> NavigationPickupTarget;
+	bool bNavigationPickupTask = false;
+	bool bNavigationPickupLowering = false;
+	float NavigationPickupLiftCommand = 0.f, NavigationPickupLowerProgressLift = 0.f, NavigationPickupLowerProgressTime = 0.f;
+	FVector NavigationPickupTargetStart = FVector::ZeroVector;
+	FQuat NavigationPickupTargetStartRotation = FQuat::Identity;
+	float NavigationPickupHeadingWorldRad = 0.f;
+	float NavigationPickupDiagnosticTime = -BIG_NUMBER;
 	int32 NavigationMapGeneration = -1;
 	FVector2D NavigationGoal = FVector2D::ZeroVector, NavigationProgressPosition = FVector2D::ZeroVector;
 	TArray<FVector2D> NavigationRoute;
@@ -578,6 +598,8 @@ private:
 	 * their callbacks with zero every frame, so sharing DriveInput would erase a
 	 * valid automatic command before the chassis Tick consumes it. */
 	float AutoDriveInput = 0.f, AutoSteerInput = 0.f, AutoLiftInput = 0.f, AutoReachInput = 0.f, AutoSideShiftInput = 0.f;
+	bool bPickupPrepositionLift = false;
+	float PickupPrepositionLiftTarget = 0.f, PickupPrepositionLastLift = 0.f, PickupPrepositionLastProgressTime = 0.f;
 	float LastAppliedDriveInput = 0.f, LastAppliedSteerInput = 0.f, LastAppliedLiftInput = 0.f, LastAppliedReachInput = 0.f, LastAppliedSideShiftInput = 0.f;
 	float LiftCm = 0.f, ReachCm = 0.f, SideShiftCm = 0.f;
 	float TargetForwardSpeedCmPerSec = 0.f, CurrentForwardSpeedCmPerSec = 0.f, CurrentYawRateDegPerSec = 0.f, DriveDebugElapsed = 0.f;
@@ -651,13 +673,42 @@ private:
 	float DepthObservedMinimumCm = -BIG_NUMBER, DepthObservedMaximumCm = -BIG_NUMBER, LastDepthReadTime = -BIG_NUMBER;
 	FString LastDepthReadStatus = TEXT("not measured");
 	float VisionProcessElapsed = 0.f, AutoPickupStateElapsed = 0.f, AutoLiftStartCm = 0.f, AutoLiftPalletStartZ = 0.f, AutoRequiredForwardTravelCm = -BIG_NUMBER, AutoMaximumForwardTravelCm = -BIG_NUMBER;
+	TWeakObjectPtr<AActor> AutoPickupSelectedPallet;
+	bool bDetectionBackoutActive = false, bDetectionBackoutAttempted = false;
+	bool bDetectionBackoutReacquiringLockedTarget = false;
+	int32 AutoPickupRecoveryBackoutAttempts = 0;
+	int32 InitialOpeningSearchBackouts = 0;
+	float InitialSearchYawStartDeg = 0.f, InitialSearchYawOffsetDeg = 0.f;
+	FVector DetectionBackoutStart = FVector::ZeroVector, DetectionBackoutForward = FVector::ForwardVector;
+	float DetectionBackoutTargetCm = 20.f;
 	FVector AutoInsertionStartLocation = FVector::ZeroVector;
+	FVector AutoInsertionStartForward = FVector::ForwardVector;
+	FVector AutoInsertionTargetStartLocation = FVector::ZeroVector;
+	FVector AutoInsertionOpeningWorld[2] = {FVector::ZeroVector, FVector::ZeroVector};
+	FVector AutoInsertionOpeningUp = FVector::UpVector;
+	float AutoInsertionOpeningHeight[2] = {0.f, 0.f};
+	float AutoInsertionOpeningWidth[2] = {0.f, 0.f};
+	float AutoInsertionStartLiftCm = 0.f, AutoInsertionStartSideShiftCm = 0.f;
+	float AutoInsertionBaselineLateralCm = 0.f;
+	bool bAutoInsertionOcclusionConfirmed = false;
+	float AutoInsertionPlanTimeoutSeconds = 0.f;
+	float AutoInsertionInitialGapCm = 0.f;
+	float AutoInsertionLastObservedTravelCm = 0.f;
+	float AutoInsertionLastObservedTime = -BIG_NUMBER;
+	float AutoInsertionLastProgressTime = -BIG_NUMBER;
+	float AutoInsertionProgressCm = 0.f;
+	float AutoInsertionConflictStartTime = -BIG_NUMBER;
+	float AutoInsertionHeightUnavailableStartTime = -BIG_NUMBER;
+	int32 AutoInsertionHeightUnavailableAnalysisFrame = -1;
+	int32 AutoInsertionConflictAnalysisFrame = -1;
+	int32 AutoInsertionConflictFrames = 0;
 	FVector AutoApproachStartLocation = FVector::ZeroVector, AutoApproachStartForward = FVector::ForwardVector;
 	float AutoApproachStartDistanceCm = -BIG_NUMBER, AutoApproachRequiredTravelCm = -BIG_NUMBER, LastAutoApproachTravelCm = -BIG_NUMBER;
 	float AutoApproachPlannedTravelCm = -BIG_NUMBER, AutoApproachTravelBudgetCm = -BIG_NUMBER;
 	int32 AutoApproachReplanCount = 0;
 	float AutoRequiredForkAdvanceCm = -BIG_NUMBER, AutoChassisAdvanceNeededCm = -BIG_NUMBER, AutoReachTargetCm = -BIG_NUMBER, AutoInsertionStartReachCm = -BIG_NUMBER;
 	float LastAutoCameraDistanceCm = -BIG_NUMBER, LastAutoForkTipRemainingCm = -BIG_NUMBER;
+	int32 LastApproachDistanceLogSensorFrameId = -1;
 	float AutoApproachLastProgressDistanceCm = -BIG_NUMBER, AutoApproachLastProgressTime = -BIG_NUMBER;
 	bool bLastAutoApproachBlocked = false;
 	/** Last actual observation of the locked target; it is never presented as a
@@ -681,8 +732,17 @@ private:
 	bool bLockedTargetWorldValid = false;
 	bool bLastVisionPartialTargetEvidence = false;
 	float TrackingRecoveryStartTime = -BIG_NUMBER;
+	float TrackingRecoveryAccumulatedSeconds = 0.f;
+	int32 TrackingRecoveryStableFrames = 0;
+	int32 TrackingRecoveryLastAnalysisFrame = -1;
+	uint8 TrackingRecoveryRecentObservations = 0;
 	bool bResumeAlignmentAfterTracking = false;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Tracking") float TrackingRecoveryTimeoutSeconds = 4.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Tracking") float TrackingRecoveryTotalTimeoutSeconds = 30.f;
+	/** After a verified RGB-D lock, control can transform the locked target back
+	 * into the moving ForkCarriage frame instead of requiring a full pair on
+	 * every capture.  New RGB-D pairs still remain the only target update path. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Tracking", meta=(ClampMin="1.0", ClampMax="60.0")) float LockedTargetOdometryTimeoutSeconds = 40.f;
 	bool bAutoApproachStraightDiagnostic = false;
 	bool bApproachSteeringInDeadband = false;
 	bool bSavedLastValidVisionArtifact = false, bSavedFirstVisionFailureArtifact = false;
@@ -722,6 +782,9 @@ private:
 	float LastAlignmentLiftCorrectionCm = -BIG_NUMBER;
 
 	float LastMeasuredOpeningBottomCm = -BIG_NUMBER, LastMeasuredOpeningTopCm = -BIG_NUMBER, LastAllowedForkTopMinCm = -BIG_NUMBER, LastAllowedForkTopMaxCm = -BIG_NUMBER, LastForkTopLocalCm = -BIG_NUMBER, LastHeightTargetLiftCm = -BIG_NUMBER;
+	/** Last capture cycle for which height alignment was logged.  Control ticks
+	 * can outnumber sensor frames, so this prevents repeated stale warnings. */
+	int32 LastHeightDecisionSensorFrameId = -1;
 	bool bPreApproachHeightAlignment = false;
 	int32 InvalidHeightRangeVisionFrames = 0;
 	float LastVisionTotalMs = 0.f, LastVisionMaxMs = 0.f;
@@ -741,6 +804,7 @@ private:
 
 	int32 DepthDebugViewMode = 0;
 	bool bDetailedSensorDiagnostics = false;
+	bool bStatusHudVisible = false;
 
 	bool bCameraOrbiting = false, bWasDriving = false;
 	float LastCollisionLogTime = -BIG_NUMBER;
@@ -772,6 +836,8 @@ private:
 	void TogglePalletSensorExposureMode();
 	void CaptureRgbExposureReference();
 	void ToggleDetailedSensorDiagnostics();
+	void ToggleStatusHud();
+	void ToggleSelectionMapInput();
 	void ToggleAutoApproachStraightDiagnostic();
 	void ToggleSensorOcclusionDiagnostic();
 	void ToggleLidarDebug();
@@ -791,9 +857,10 @@ private:
 	void CancelAutoPickup(const FString& Reason, bool bFailure);
 	bool HasPhysicalPalletLift(float& OutPalletRiseCm) const;
 
-	bool ComputeAutoInsertionGeometry(const FOpeningDetection& Detection, float& OutForkTipToFrontCm, float& OutRemainingForkAdvanceCm, float& OutReachRemainingCm, float& OutChassisAdvanceCm, float& OutLateralErrorCm, float& OutLiftCorrectionCm) const;
+	bool ComputeAutoInsertionGeometry(const FOpeningDetection& Detection, float& OutForkTipToFrontCm, float& OutRemainingForkAdvanceCm, float& OutReachRemainingCm, float& OutChassisAdvanceCm, float& OutLateralErrorCm, float& OutLiftCorrectionCm, bool* OutHeightTargetValid = nullptr) const;
 	bool ComputeOpeningHeightAlignment(const FOpeningDetection& Detection, float& OutAllowedForkTopMinCm, float& OutAllowedForkTopMaxCm, float& OutCurrentForkTopLocalCm, float& OutTargetLiftStrokeCm) const;
 	void UpdateLockedTargetWorldMeasurement(const FOpeningDetection& Detection);
+	bool BuildLockedTargetOdometryPrediction(FOpeningDetection& OutPrediction) const;
 	void ClearAutomaticCommands();
 	bool IsAutoPickupMotionActive() const;
 	float GetForkTipAheadOfSensorCm() const;

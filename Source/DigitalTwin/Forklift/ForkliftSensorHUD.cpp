@@ -6,6 +6,10 @@
 #include "Forklift/ForkliftSlamComponent.h"
 #include "Forklift/ForkliftNavigationSensorComponent.h"
 #include "Forklift/ForkliftPlayerController.h"
+#include "Forklift/Pallet.h"
+#include "Forklift/WoodPallet.h"
+#include "EngineUtils.h"
+#include "Engine/StaticMeshActor.h"
 #include "Engine/Canvas.h"
 #include "Engine/TextureRenderTarget2D.h"
 #include "GameFramework/PlayerController.h"
@@ -15,7 +19,7 @@ void AForkliftSensorHUD::DrawHUD()
 	Super::DrawHUD();
 	if (!Canvas || !PlayerOwner) return;
 	AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(PlayerOwner->GetPawn());
-	if (!Forklift) return;
+	if (!IsValid(Forklift)) return;
 
 	const bool bShowDiagnostics = Forklift->IsDetailedSensorDiagnostics();
 	const auto DrawBatteryPanel = [this, Forklift]()
@@ -76,8 +80,6 @@ void AForkliftSensorHUD::DrawHUD()
 
 	DrawRect(bRunning ? FLinearColor(.65f, .18f, .12f, .92f) : FLinearColor(.08f, .32f, .12f, .92f), 24.f, ButtonY, 240.f, 48.f);
 	DrawText(bRunning ? TEXT("작업 중지") : TEXT("파레트 자동 집기"), FLinearColor::White, 40.f, ButtonY + 13.f, nullptr, 1.f);
-	DrawRect(FLinearColor(.35f, .22f, .08f, .92f), 274.f, ButtonY, 240.f, 48.f);
-	DrawText(TEXT("목재 파레트 생성"), FLinearColor::White, 290.f, ButtonY + 13.f, nullptr, 1.f);
 	DrawText(FString::Printf(TEXT("Auto: %s - %s"), *AAutomatedForklift::AutoPickupStateToString(Forklift->GetAutoPickupState()), *Forklift->GetAutoPickupStatus()), FLinearColor::White, 24.f, ButtonY - 24.f, nullptr, .78f);
 	if (const AForkliftPlayerController* Controller = Cast<AForkliftPlayerController>(PlayerOwner)) DrawText(Controller->GetWoodPalletPlacementStatus(), FLinearColor::Yellow, 274.f, ButtonY - 24.f, nullptr, .75f);
 	// This panel is independent of V preview and K collision debug. It is drawn
@@ -161,7 +163,8 @@ void AForkliftSensorHUD::DrawHUD()
 
 	UTextureRenderTarget2D* SensorImage = Forklift->GetPalletSensorRenderTarget();
 	const int32 Mode = Forklift->GetPalletSensorDisplayMode();
-	if (!SensorImage || Mode == 0) { DrawNavigationPanel(); DrawBatteryPanel(); return; }
+	if (SensorImage && Mode != 0)
+	{
 
 	const float Aspect = static_cast<float>(SensorImage->SizeX) / FMath::Max(1, SensorImage->SizeY);
 
@@ -179,14 +182,17 @@ void AForkliftSensorHUD::DrawHUD()
 	// displayed colours back into RGB-D measurement.
 	const int32 DW=SensorImage->SizeX,DH=SensorImage->SizeY; const TArray<float>& Depth=Forklift->GetLatestDepthCm(); float MinD=0.f,MaxD=0.f; Forklift->GetDepthDisplayRange(MinD,MaxD);
 	DrawRect(FLinearColor(.12f,0.f,.18f,1.f),DepthX,DepthY,Width,Height);
-	if (Forklift->IsDepthFrameValid()) for (int32 PY=0;PY<DH;PY+=4) for (int32 PX=0;PX<DW;PX+=4) if (Depth.IsValidIndex(PY*DW+PX))
+	// Canvas draws one item per sample; a stride of eight cuts the preview's
+	// draw calls by 75% while leaving the raw depth and detector untouched.
+	constexpr int32 DepthPreviewStride = 8;
+	if (Forklift->IsDepthFrameValid()) for (int32 PY=0;PY<DH;PY+=DepthPreviewStride) for (int32 PX=0;PX<DW;PX+=DepthPreviewStride) if (Depth.IsValidIndex(PY*DW+PX))
 	{
 		const float D=Depth[PY*DW+PX]; const bool bSensorValid=FMath::IsFinite(D)&&D>=Forklift->GetDepthSensorMinimumCm()&&D<=Forklift->GetDepthSensorMaximumCm(); const bool bInRange=bSensorValid&&D>=MinD&&D<=MaxD; const float N=bInRange?FMath::Clamp((D-MinD)/FMath::Max(1.f,MaxD-MinD),0.f,1.f):0.f;
 		// Purple is invalid transport data. Cyan/orange are valid raw values
 		// outside the selected display range, never silently converted to zero.
 		const bool bColour = (DepthView & 1) != 0;
 		const FLinearColor C=!bSensorValid?FLinearColor(.55f,0.f,.8f,1.f):(D<MinD?FLinearColor(0.f,.75f,1.f,1.f):(D>MaxD?FLinearColor(1.f,.28f,.05f,1.f):(bColour?FLinearColor(1.f-N,N,.15f,1.f):FLinearColor(N,N,N,1.f))));
-		DrawRect(C,DepthX+Width*PX/DW,DepthY+Height*PY/DH,Width*4.f/DW+1.f,Height*4.f/DH+1.f);
+		DrawRect(C,DepthX+Width*PX/DW,DepthY+Height*PY/DH,Width*DepthPreviewStride/DW+1.f,Height*DepthPreviewStride/DH+1.f);
 	}
 	DrawRect(FLinearColor::White,DepthX,DepthY,Width,1.f); DrawRect(FLinearColor::White,DepthX,DepthY+Height-1.f,Width,1.f); DrawRect(FLinearColor::White,DepthX,DepthY,1.f,Height); DrawRect(FLinearColor::White,DepthX+Width-1.f,DepthY,1.f,Height);
 	const float DepthAge=Forklift->GetWorld()?FMath::Max(0.f,Forklift->GetWorld()->GetTimeSeconds()-Forklift->GetDepthFrameTimestampSeconds()):-1.f;
@@ -233,7 +239,9 @@ void AForkliftSensorHUD::DrawHUD()
 
 	DrawText(FString::Printf(TEXT("O mode %d: %s"), DebugView, *Forklift->GetVisionDebugViewName()), FLinearColor::White, X + 8.f, Y + 8.f, nullptr, .8f);
 	DrawText(Forklift->GetVisionDebugViewStatus(), FLinearColor(.85f, .85f, .85f, 1.f), X + 8.f, Y + 66.f, nullptr, .39f);
-	DrawText(Forklift->GetLastRgbCaptureSettings(), FLinearColor(.70f, .85f, 1.f, 1.f), X + 8.f, Y + 25.f, nullptr, .40f);
+	const FString CaptureSettings = Forklift->GetLastRgbCaptureSettings();
+	if (!CaptureSettings.IsEmpty())
+		DrawText(CaptureSettings, FLinearColor(.70f, .85f, 1.f, 1.f), X + 8.f, Y + 25.f, nullptr, .40f);
 	DrawText(FString::Printf(TEXT("1: light/camera audit | 2: EV sweep | 3: %s profile | 4: manual/bounded auto | 5: current reference"), Forklift->IsUsingLegacyRgbCaptureProfile() ? TEXT("legacy") : TEXT("current")), FLinearColor(.7f, 1.f, .7f, 1.f), X + 8.f, Y + 39.f, nullptr, .45f);
 	DrawText(Forklift->GetRgbExposureDiagnosticStatus(), FLinearColor(.95f, .9f, .45f, 1.f), X + 8.f, Y + 52.f, nullptr, .43f);
 	DrawText(Forklift->GetLastRgbReadStatistics(), FLinearColor(.75f, .9f, 1.f, 1.f), X + 8.f, Y + Height - 20.f, nullptr, .52f);
@@ -352,16 +360,79 @@ void AForkliftSensorHUD::DrawHUD()
 			}
 		}
 	}
+	}
 	DrawNavigationPanel();
+	// Draw last so the optional RGB-D preview cannot cover load telemetry.
 	if (bShowDiagnostics)
 	{
-	// Draw last so the optional RGB-D preview cannot cover load telemetry.
-	DrawRect(FLinearColor(.015f, .025f, .04f, .92f), PhysicsPanelX, PhysicsPanelY, PhysicsPanelWidth, 128.f);
-	DrawText(TEXT("하중 / Chaos 물리 상태"), FLinearColor(0.f, .85f, 1.f), PhysicsPanelX + 10.f, PhysicsPanelY + 8.f, nullptr, .82f);
-	DrawText(FString::Printf(TEXT("지지 하중: %.0f kg  |  속도: %.0f%%"), Forklift->GetSupportedLoadKg(), Forklift->GetCurrentDriveSpeedMultiplier() * 100.f), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 34.f, nullptr, .66f);
-	DrawText(FString::Printf(TEXT("표면 마찰: %.2f  |  충돌: %s"), Forklift->GetActiveLoadFriction(), *Forklift->GetActiveLoadCollisionStatus()), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 54.f, nullptr, .60f);
-	DrawText(TEXT("질량/마찰/감쇠: C++ Chaos 적용"), FLinearColor(.65f, .9f, .7f), PhysicsPanelX + 10.f, PhysicsPanelY + 78.f, nullptr, .60f);
-	DrawText(TEXT("포크가 실제 지지할 때만 하중 반영"), FLinearColor(.75f, .8f, .9f), PhysicsPanelX + 10.f, PhysicsPanelY + 98.f, nullptr, .56f);
+		DrawRect(FLinearColor(.015f, .025f, .04f, .92f), PhysicsPanelX, PhysicsPanelY, PhysicsPanelWidth, 128.f);
+		DrawText(TEXT("하중 / Chaos 물리 상태"), FLinearColor(0.f, .85f, 1.f), PhysicsPanelX + 10.f, PhysicsPanelY + 8.f, nullptr, .82f);
+		DrawText(FString::Printf(TEXT("지지 하중: %.0f kg  |  속도: %.0f%%"), Forklift->GetSupportedLoadKg(), Forklift->GetCurrentDriveSpeedMultiplier() * 100.f), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 34.f, nullptr, .66f);
+		DrawText(FString::Printf(TEXT("표면 마찰: %.2f  |  충돌: %s"), Forklift->GetActiveLoadFriction(), *Forklift->GetActiveLoadCollisionStatus()), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 54.f, nullptr, .60f);
+		DrawText(TEXT("질량/마찰/감쇠: C++ Chaos 적용"), FLinearColor(.65f, .9f, .7f), PhysicsPanelX + 10.f, PhysicsPanelY + 78.f, nullptr, .60f);
+		DrawText(TEXT("포크가 실제 지지할 때만 하중 반영"), FLinearColor(.75f, .8f, .9f), PhysicsPanelX + 10.f, PhysicsPanelY + 98.f, nullptr, .56f);
+	}
+	if (const AForkliftPlayerController* Controller = Cast<AForkliftPlayerController>(PlayerOwner); Controller && Controller->IsSelectionMapVisible())
+	{
+		const FBox2D Rect = AForkliftPlayerController::SelectionMapRect(Canvas->SizeX, Canvas->SizeY);
+		DrawRect(FLinearColor(.015f, .025f, .04f, .95f), Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Rect.GetSize().Y);
+		DrawText(TEXT("Target selection (Tab to close)"), FLinearColor::White, Rect.Min.X + 8.f, Rect.Min.Y + 8.f, nullptr, .8f);
+		const auto DrawOutline = [this](const FVector2D& A, const FVector2D& B, const FLinearColor& Color)
+		{
+			DrawLine(A.X, A.Y, B.X, A.Y, Color, 1.f); DrawLine(B.X, A.Y, B.X, B.Y, Color, 1.f);
+			DrawLine(B.X, B.Y, A.X, B.Y, Color, 1.f); DrawLine(A.X, B.Y, A.X, A.Y, Color, 1.f);
+		};
+		struct FMapTargetStack { FVector2D Center; FVector2D WorldCenter; int32 Count = 0; };
+		TArray<FMapTargetStack> TargetStacks;
+		// Draw structures first so their outlines cannot obscure pallet targets.
+		for (int32 Pass = 0; Pass < 2; ++Pass) for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+		{
+			AActor* Actor = *It;
+			const bool bTarget = Actor->IsA<APallet>() || Actor->IsA<AWoodPallet>();
+			if ((Pass == 0 && (bTarget || !Actor->IsA<AStaticMeshActor>())) || (Pass == 1 && !bTarget)) continue;
+			if (const AWoodPallet* Wood = Cast<AWoodPallet>(Actor); Wood && Wood->IsPlacementPreview()) continue;
+			FVector Center, Extent; Actor->GetActorBounds(true, Center, Extent);
+			if (Extent.IsNearlyZero()) continue;
+			const FVector2D A = Controller->SelectionMapWorldToScreen(Center + FVector(-Extent.X, -Extent.Y, 0.f), Canvas->SizeX, Canvas->SizeY);
+			const FVector2D B = Controller->SelectionMapWorldToScreen(Center + FVector(Extent.X, Extent.Y, 0.f), Canvas->SizeX, Canvas->SizeY);
+			const FVector2D Min(FMath::Min(A.X, B.X), FMath::Min(A.Y, B.Y));
+			const FVector2D Max(FMath::Max(A.X, B.X), FMath::Max(A.Y, B.Y));
+			if (Max.X < Rect.Min.X || Min.X > Rect.Max.X || Max.Y < Rect.Min.Y || Min.Y > Rect.Max.Y) continue;
+			const FVector2D ClippedMin(FMath::Clamp(Min.X, Rect.Min.X, Rect.Max.X), FMath::Clamp(Min.Y, Rect.Min.Y, Rect.Max.Y));
+			const FVector2D ClippedMax(FMath::Clamp(Max.X, Rect.Min.X, Rect.Max.X), FMath::Clamp(Max.Y, Rect.Min.Y, Rect.Max.Y));
+			DrawOutline(ClippedMin, ClippedMax, bTarget ? (Controller->GetSelectedWorkTarget() == Actor ? FLinearColor::Yellow : FLinearColor::Green) : FLinearColor::White);
+			if (bTarget)
+			{
+				const FVector2D P = Controller->SelectionMapWorldToScreen(Center, Canvas->SizeX, Canvas->SizeY);
+				const FVector2D WorldCenter(Center.X, Center.Y);
+				FMapTargetStack* Stack = TargetStacks.FindByPredicate([&WorldCenter](const FMapTargetStack& Item) { return FVector2D::Distance(Item.WorldCenter, WorldCenter) <= 1.f; });
+				if (!Stack) { FMapTargetStack NewStack; NewStack.Center = P; NewStack.WorldCenter = WorldCenter; TargetStacks.Add(NewStack); Stack = &TargetStacks.Last(); }
+				++Stack->Count;
+			}
+		}
+		// Vertically stacked pallets have the same top-view outline. Show their
+		// count explicitly; clicking the outline still opens every matching pallet.
+		for (const FMapTargetStack& Stack : TargetStacks) if (Stack.Count > 1 && Rect.IsInside(Stack.Center))
+		{
+			const FString Count = FString::Printf(TEXT("x%d"), Stack.Count);
+			DrawText(Count, FLinearColor::Green, FMath::Clamp(Stack.Center.X + 3.f, Rect.Min.X, Rect.Max.X - 20.f), FMath::Clamp(Stack.Center.Y - 12.f, Rect.Min.Y, Rect.Max.Y - 12.f), nullptr, .6f);
+		}
+		const FVector2D Truck = Controller->SelectionMapWorldToScreen(Forklift->GetActorLocation(), Canvas->SizeX, Canvas->SizeY);
+		const FVector Forward = Forklift->GetActorForwardVector();
+		if (Rect.IsInside(Truck))
+		{
+			DrawRect(FLinearColor::Yellow, Truck.X - 3.f, Truck.Y - 3.f, 6.f, 6.f);
+			DrawLine(Truck.X, Truck.Y, Truck.X + Forward.Y * 16.f, Truck.Y - Forward.X * 16.f, FLinearColor::Yellow, 2.f);
+		}
+		const auto& Candidates = Controller->GetSelectionMapCandidates();
+		for (int32 Index = 0; Index < Candidates.Num(); ++Index)
+		{
+			const AActor* Target = Candidates[Index].Get();
+			if (!Target) continue;
+			const FBox2D Button = AForkliftPlayerController::SelectionCandidateRect(Canvas->SizeX, Canvas->SizeY, Index);
+			DrawRect(FLinearColor(.04f, .16f, .12f, .96f), Button.Min.X, Button.Min.Y, Button.GetSize().X, Button.GetSize().Y);
+			DrawText(FString::Printf(TEXT("%d. %s (Z %.0f cm)"), Index + 1, *Target->GetName(), Target->GetActorLocation().Z), FLinearColor::White, Button.Min.X + 5.f, Button.Min.Y + 4.f, nullptr, .6f);
+		}
 	}
 	DrawBatteryPanel();
 }
