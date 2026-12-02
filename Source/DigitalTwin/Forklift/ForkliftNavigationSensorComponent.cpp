@@ -131,6 +131,7 @@ void UForkliftNavigationSensorComponent::PerformScan()
 			{
 				Sample.ReturnKind = ELidarReturnKind::ExternalHit;
 				Sample.bValid = true;
+				Sample.HitActor = Hit.GetActor();
 			}
 		}
 		else
