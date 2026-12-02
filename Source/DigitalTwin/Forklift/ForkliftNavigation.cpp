@@ -321,6 +321,7 @@ void AAutomatedForklift::StopNavigation()
 	NavigationRoute.Reset();
 	bNavigationGoalSet=false;
 	bNavigationGoalIsManual=false;
+	bFleetPickupGoal=false;
 	ActiveWorkStation = INDEX_NONE;
 	NavigationStatus = TEXT("자동 탐색 중지");
 }
@@ -387,6 +388,7 @@ FBox2D AAutomatedForklift::RackMenuButtonRect(float Width, float Height, int32 S
 
 void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPendingRequest)
 {
+	bFleetPickupGoal = false;
 	RackDropPhase = ERackDropPhase::Idle;
 	RackHeightTarget.Reset();
 	RackHeightCommand = 0.f;
@@ -471,6 +473,23 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 			Manager->NotifyPlayerDeliveryOrder(this, Index, Slot);
 	}
 	UE_LOG(LogTemp, Log, TEXT("Work station %d: %s"), Index, *NavigationStatus);
+}
+
+bool AAutomatedForklift::GoToFleetPickupPoint(const FVector& WorldPoint)
+{
+	const UForkliftSlamComponent* Slam = FindComponentByClass<UForkliftSlamComponent>();
+	if (!Slam || !NavigationSensor || !NavigationSensor->bScanEnabled ||
+		!Slam->IsTrackingFresh(GetWorld()->GetTimeSeconds())) return false;
+	const FVector2D Start = BodyPose(Slam, NavigationSensor);
+	ResolveWorkStations(*Slam, Start);
+	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - Slam->GetPredictedYaw();
+	const FVector2D WorldDelta(WorldPoint.X - GetActorLocation().X, WorldPoint.Y - GetActorLocation().Y);
+	bFleetPickupGoal = true;
+	FleetPickupHeadingWorldRadians = 0.f;
+	SetNavigationGoalInMap(Start + NavRotate(WorldDelta, -MapToWorldYaw));
+	if (HasNavigationGoal()) return true;
+	bFleetPickupGoal = false;
+	return false;
 }
 
 bool AAutomatedForklift::SetNavigationGoalInMap(FVector2D Goal, int32 StationIndex)
@@ -692,7 +711,7 @@ bool AAutomatedForklift::PlanNavigationRoute(FVector2D Start)
 	const auto* S = FindComponentByClass<UForkliftSlamComponent>();
 	NavigationRoute.Reset();
 	if (!S) return false;
-	const bool bFactoryRoute = ActiveWorkStation != INDEX_NONE || (!bNavigationGoalIsManual && HasFactoryRackRows());
+	const bool bFactoryRoute = bFleetPickupGoal || ActiveWorkStation != INDEX_NONE || (!bNavigationGoalIsManual && HasFactoryRackRows());
 	const FVector WorldStart = GetActorLocation();
 	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*S);
 	const float HalfWidth = GetNavigationHalfWidth();
@@ -827,12 +846,29 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		NavigationStatus = FString::Printf(TEXT("%s 이동 대기: 지도 자동 복구 후 경로 재계산"), *WorkStationLabel(ResumeStation));
 		return;
 	}
+	if (S && NavigationMapGeneration != S->GetMapGeneration() && !bNavigationGoalIsManual)
+	{
+		// SLAM may reset its map after several rejected scans. A patrol has no
+		// fixed destination, so choose a new goal in the replacement map.
+		NavigationMapGeneration = S->GetMapGeneration();
+		bNavigationGoalSet = false;
+		NavigationRoute.Reset();
+		ExplorationVisited.Reset();
+		ExplorationBlockedUntil.Reset();
+		NavigationAvoidUntil.Reset();
+		NavigationRecoveryStart = -1.f;
+		NavigationRecoveryAttempts = 0;
+		NavigationTrackingWaitStart = -1.f;
+		NavigationProgressTime = Now;
+		NavigationStatus = TEXT("자동 탐색: SLAM 지도 재설정 후 경로 다시 찾는 중");
+		return;
+	}
 	if (!S || !NavigationSensor || !NavigationSensor->bScanEnabled || NavigationMapGeneration!=S->GetMapGeneration())
 	{
 		StopNavigation(); NavigationStatus=TEXT("중지: 센서 꺼짐 또는 지도 초기화"); return;
 	}
 	const bool bTrackingFresh = S->IsTrackingFresh(Now);
-	const bool bFactoryNavigation = HasFactoryRackRows() && (ActiveWorkStation != INDEX_NONE || !bNavigationGoalIsManual);
+	const bool bFactoryNavigation = HasFactoryRackRows() && (bFleetPickupGoal || ActiveWorkStation != INDEX_NONE || !bNavigationGoalIsManual);
 	const bool bUseFactoryOdometry = bAllowSimulatorPoseFallback && !bTrackingFresh && bFactoryNavigation && FactoryPoseGeneration == S->GetMapGeneration();
 	if (bUsingFactoryOdometry != bUseFactoryOdometry)
 	{
@@ -850,6 +886,8 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	{
 		if (bFrameSeverelyStalled)
 			NavigationStatus = FString::Printf(TEXT("정지: 심한 프레임 지연 %.0fms (한도 500ms)"), Dt * 1000.f);
+		else if (NavigationSensor->GetLatestScan().TimestampSeconds <= 0.0)
+			NavigationStatus = TEXT("시작 대기: LiDAR 첫 전체 스캔 수집 중");
 		else if (ScanAge > ScanTimeout)
 			NavigationStatus = FString::Printf(TEXT("정지: 라이다 스캔 지연 %.2fs (한도 %.2fs)"), ScanAge, ScanTimeout);
 		else
@@ -931,6 +969,9 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		{
 			const int32 ArrivedStation = ActiveWorkStation;
 			const int32 ArrivedRackSlot = ActiveRackSlot;
+			if (bFleetPickupGoal && FMath::Abs(FMath::UnwindRadians(
+				FleetPickupHeadingWorldRadians - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(5.f))
+				goto FollowNavigationRoute;
 			if (ArrivedStation != INDEX_NONE)
 			{
 				const float HeadingError = FMath::UnwindRadians(ActiveRackSlot == INDEX_NONE ? WorkStations[ArrivedStation].Heading - GetNavigationHeading(*S) : RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw));
@@ -1100,10 +1141,12 @@ FollowNavigationRoute:
 			// motion was clear. Keep pivot turns for targets well off the nose.
 			const float PivotPenalty=Speed==0.f ? 35.f : 0.f;
 			float FinalHeadingPenalty = 0.f;
-			if (ActiveWorkStation != INDEX_NONE && FVector2D::Distance(Pose, NavigationGoal) < 200.f)
+			if ((ActiveWorkStation != INDEX_NONE || bFleetPickupGoal) && FVector2D::Distance(Pose, NavigationGoal) < 200.f)
 			{
-				const float DesiredHeading = ActiveRackSlot == INDEX_NONE ? WorkStations[ActiveWorkStation].Heading :
-					RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw) + HeadingNow;
+				const float DesiredHeading = bFleetPickupGoal
+					? FleetPickupHeadingWorldRadians - FMath::DegreesToRadians(GetActorRotation().Yaw) + HeadingNow
+					: (ActiveRackSlot == INDEX_NONE ? WorkStations[ActiveWorkStation].Heading :
+						RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw) + HeadingNow);
 				const float Error = FMath::Abs(FMath::UnwindRadians(DesiredHeading - HeadingNow - A));
 				FinalHeadingPenalty = Error * 100.f;
 			}

@@ -5,6 +5,7 @@
 #include "ForkliftFleetManager.generated.h"
 
 class AAutomatedForklift;
+class APallet;
 
 /** Small local fleet coordinator for the factory simulation. */
 UCLASS()
@@ -34,6 +35,17 @@ private:
 	struct FForkliftWorkTask;
 	void ReleaseWorkerTaskSlots(const FForkliftWorkTask& Task);
 	void CompleteWorkerTask(int32 TaskIndex);
+	bool PrepareStagingOperation(AAutomatedForklift* LeadForklift);
+	void UpdateStagingOperation();
+	void StartNextStagingWorker();
+	void MarkStagingArea(const FBox2D& Bounds);
+	enum class EStagingPhase : uint8 { Idle, ToOuterApproach, ToPickupApproach, Picking, ToDestination, Unloading };
+	struct FStagingOrder
+	{
+		TWeakObjectPtr<APallet> Pallet;
+		int32 Zone = INDEX_NONE;
+		int32 Slot = INDEX_NONE;
+	};
 
 	enum class EWorkerTaskPhase : uint8 { ToSource, WaitForPickupHeight, Picking, ToBuffer, Unloading };
 	struct FForkliftWorkTask
@@ -51,6 +63,17 @@ private:
 	UPROPERTY() TArray<TObjectPtr<AAutomatedForklift>> PatrolForklifts;
 	TMap<uint64, float> BlockedPairSeconds;
 	TArray<FForkliftWorkTask> WorkTasks;
+	TArray<FStagingOrder> StagingOrders;
+	TWeakObjectPtr<AAutomatedForklift> StagingLeadForklift;
+	int32 StagingWorkerIndex = INDEX_NONE;
+	EStagingPhase StagingPhase = EStagingPhase::Idle;
+	float StagingPhaseStartSeconds = 0.f;
+	float StagingPreparationStartSeconds = 0.f;
+	int32 StagingCompletedCount = 0;
+	bool bStagingRouteIssued = false;
+	bool bStagingArrived = false;
+	bool bStagingOperationActive = false;
+	bool bStagingPreparationPending = false;
 	TSet<int32> ReservedRackSlots;
 	TSet<int32> FailedSourceSlots;
 	TWeakObjectPtr<AAutomatedForklift> PlayerDeliveryForklift;

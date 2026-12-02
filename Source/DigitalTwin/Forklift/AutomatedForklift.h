@@ -481,6 +481,7 @@ public:
 	int32 RackMenuSlot = INDEX_NONE;
 	static FBox2D RackMenuButtonRect(float Width, float Height, int32 Slot);
 	void GoToStation(int32 Index, int32 Slot = INDEX_NONE, bool bResumingPendingRequest = false);
+	bool GoToFleetPickupPoint(const FVector& WorldPoint);
 	bool IsSupportedPallet(const AActor* Actor) const;
 	bool HasPendingWorkStation() const { return PendingWorkStation != INDEX_NONE; }
 	int32 GetSelectedWorkStation() const { return HasPendingWorkStation() ? PendingWorkStation : ActiveWorkStation; }
@@ -572,6 +573,8 @@ private:
 	int32 ExplorationBlockedGoals = 0;
 	float NavigationTrackingWaitStart = -1.f;
 	bool bNavigationActive = false, bNavigationGoalSet = false, bNavigationGoalIsManual = false;
+	bool bFleetPickupGoal = false;
+	float FleetPickupHeadingWorldRadians = 0.f;
 	int32 NavigationMapGeneration = -1;
 	FVector2D NavigationGoal = FVector2D::ZeroVector, NavigationProgressPosition = FVector2D::ZeroVector;
 	TArray<FVector2D> NavigationRoute;
