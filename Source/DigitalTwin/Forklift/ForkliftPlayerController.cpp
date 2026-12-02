@@ -154,7 +154,17 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 		SelectionMapPointerStart = SelectionMapPointerPrevious = MousePosition;
 		return;
 	}
-		if (bHasMouse && AAutomatedForklift::NavigationButtonRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
+	if (bHasMouse && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f && MouseX >= 530.f && MouseX <= 750.f)
+	{
+		ToggleSelectionMap();
+		return;
+	}
+	if (bHasMouse && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f && MouseX >= 760.f && MouseX <= 980.f)
+	{
+		if (AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn())) Forklift->ToggleFleetOperation();
+		return;
+	}
+	if (bHasMouse && AAutomatedForklift::NavigationButtonRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
 	{
 		if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn()))
 		{

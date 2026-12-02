@@ -71,6 +71,13 @@ void AForkliftSensorHUD::DrawHUD()
 	const bool bRunning = Forklift->GetAutoPickupState() == EAutoPickupState::Detecting || Forklift->GetAutoPickupState() == EAutoPickupState::Approaching || Forklift->GetAutoPickupState() == EAutoPickupState::Aligning || Forklift->GetAutoPickupState() == EAutoPickupState::Inserting || Forklift->GetAutoPickupState() == EAutoPickupState::Lifting;
 
 	const float ButtonY = Canvas->SizeY - 72.f;
+	DrawRect(FLinearColor(.07f, .29f, .48f, .94f), 530.f, ButtonY, 220.f, 48.f);
+	DrawText(TEXT("대상 지도 (Tab)"), FLinearColor::White, 543.f, ButtonY + 12.f, nullptr, .9f);
+	DrawRect(FLinearColor(.31f, .31f, .12f, .94f), 760.f, ButtonY, 220.f, 48.f);
+	DrawText(TEXT("편대 배치 (Y)"), FLinearColor::White, 773.f, ButtonY + 12.f, nullptr, .9f);
+	DrawText(FString::Printf(TEXT("편대 %d/3 | %s | 안전 시험 T: 이동 장애물  X: 비상 정지"),
+		Forklift->GetDeployedFleetSize(), *Forklift->GetFleetOperationStatus()),
+		FLinearColor::Yellow, 530.f, ButtonY - 22.f, nullptr, .65f);
 	const FBox2D NavButton=AAutomatedForklift::NavigationButtonRect(Canvas->SizeY);
 	const bool NavActive = Forklift->IsNavigationActive() || Forklift->HasPendingWorkStation();
 	DrawRect(NavActive ? FLinearColor(.65f,.12f,.08f,.95f) : FLinearColor(.05f,.3f,.55f,.95f),NavButton.Min.X,NavButton.Min.Y,NavButton.GetSize().X,NavButton.GetSize().Y);

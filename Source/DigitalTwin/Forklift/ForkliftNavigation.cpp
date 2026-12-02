@@ -243,6 +243,12 @@ bool AAutomatedForklift::TryFleetDeadlockYield(const FString& Reason)
 	return IsNavigationActive() && TryNavigationBackOut(Reason);
 }
 
+int32 AAutomatedForklift::GetDeployedFleetSize() const
+{
+	const AForkliftFleetManager* Manager = FleetManager.Get();
+	return Manager ? Manager->GetFleetSize() : 0;
+}
+
 void AAutomatedForklift::ToggleFleetOperation()
 {
 	if (AForkliftFleetManager* Manager = FleetManager.Get())

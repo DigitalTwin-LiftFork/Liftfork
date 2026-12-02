@@ -512,6 +512,10 @@ public:
 	void SetFleetOperationMessage(const FString& Message) { FleetOperationStatus = Message; }
 	void SetFleetProtectedRegion(const FBox& Region, bool bEnabled);
 	int32 GetFleetId() const { return FleetId; }
+	bool IsEmergencyStopActive() const { return bManualEmergencyStopActive; }
+	const FString& GetSafetyInterlockStatus() const { return SafetyInterlockStatus; }
+	const FString& GetFleetOperationStatus() const { return FleetOperationStatus; }
+	int32 GetDeployedFleetSize() const;
 	bool TryFleetDeadlockYield(const FString& Reason);
 	void ToggleFleetOperation();
 	void StopFleetWork();

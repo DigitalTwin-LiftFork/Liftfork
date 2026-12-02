@@ -16,6 +16,7 @@
 #include "Dom/JsonObject.h"
 #include "TimerManager.h"
 #include "Forklift/ForkliftSlamComponent.h"
+#include "Forklift/ForkliftSafetyZone.h"
 #include "Misc/CommandLine.h"
 #include "Misc/Parse.h"
 
@@ -565,7 +566,9 @@ void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Co
 void UForkliftTransportComponent::Sync()
 {
 	AAutomatedForklift* Truck = Forklift.Get();
-	if (!bServerEnabled || !Truck || bRequestPending) return;
+	// The monitor has one vehicle session. Patrol workers keep their own battery
+	// and safety simulation but must not replace the player truck telemetry.
+	if (!bServerEnabled || !Truck || bRequestPending || Truck->GetFleetId() > 0) return;
 	SetPalletIds();
 	Truck->ScanRackRows();
 	BuildFactoryAreas();
@@ -640,6 +643,69 @@ void UForkliftTransportComponent::Sync()
 	Battery->SetStringField(TEXT("state"), ChargeState);
 	Battery->SetStringField(TEXT("message"), ChargeMessage);
 	Payload->SetObjectField(TEXT("battery"), Battery);
+	TSharedRef<FJsonObject> Simulation = MakeShared<FJsonObject>();
+	Simulation->SetNumberField(TEXT("fleet_count"), Truck->GetDeployedFleetSize());
+	Simulation->SetStringField(TEXT("fleet_status"), Truck->GetFleetOperationStatus());
+	Simulation->SetBoolField(TEXT("emergency_stop"), Truck->IsEmergencyStopActive());
+	Simulation->SetStringField(TEXT("safety_status"), Truck->GetSafetyInterlockStatus());
+	Simulation->SetStringField(TEXT("camera_status"), Truck->GetAutoPickupStatus());
+	Simulation->SetStringField(TEXT("pickup_state"), AAutomatedForklift::AutoPickupStateToString(Truck->GetAutoPickupState()));
+	Simulation->SetNumberField(TEXT("camera_frame"), Truck->GetSensorFrameId());
+	TArray<TSharedPtr<FJsonValue>> Fleet;
+	for (TActorIterator<AAutomatedForklift> It(GetWorld()); It; ++It)
+	{
+		AAutomatedForklift* Vehicle = *It;
+		if (Vehicle->GetFleetId() == INDEX_NONE) continue;
+		TSharedRef<FJsonObject> Item = MakeShared<FJsonObject>();
+		Item->SetNumberField(TEXT("id"), Vehicle->GetFleetId() + 1);
+		Item->SetBoolField(TEXT("player"), Vehicle == Truck);
+		Item->SetStringField(TEXT("navigation"), Vehicle->GetNavigationStatus());
+		Item->SetStringField(TEXT("safety"), Vehicle->GetSafetyInterlockStatus());
+		Item->SetStringField(TEXT("task"), Vehicle->GetFleetOperationStatus());
+		Item->SetNumberField(TEXT("speed_cm_s"), Vehicle->CurrentForwardSpeedCmPerSec);
+		Fleet.Add(MakeShared<FJsonValueObject>(Item));
+	}
+	Simulation->SetArrayField(TEXT("fleet"), Fleet);
+	TArray<TSharedPtr<FJsonValue>> Zones;
+	for (TActorIterator<AForkliftSafetyZone> It(GetWorld()); It; ++It)
+	{
+		TSharedRef<FJsonObject> Zone = MakeShared<FJsonObject>();
+		Zone->SetStringField(TEXT("name"), It->GetZoneLabel());
+		Zone->SetStringField(TEXT("type"), It->GetZoneType() == EForkliftSafetyZoneType::NoEntry ? TEXT("no_entry") : TEXT("speed_limit"));
+		Zone->SetNumberField(TEXT("speed_cm_s"), It->GetMaximumSpeedCmPerSec());
+		Zones.Add(MakeShared<FJsonValueObject>(Zone));
+	}
+	Simulation->SetArrayField(TEXT("safety_zones"), Zones);
+	if (const UForkliftSlamComponent* Slam = Truck->FindComponentByClass<UForkliftSlamComponent>())
+	{
+		TSharedRef<FJsonObject> Map = MakeShared<FJsonObject>();
+		Map->SetStringField(TEXT("status"), Slam->GetStatus());
+		Map->SetNumberField(TEXT("confidence"), Slam->GetConfidence());
+		Map->SetNumberField(TEXT("scans"), Slam->GetScanCount());
+		Map->SetNumberField(TEXT("updates"), Slam->GetMapUpdateCount());
+		Map->SetNumberField(TEXT("heading"), Truck->GetNavigationMapHeading());
+		const FVector2D Pose = Truck->GetNavigationMapPose();
+		Map->SetNumberField(TEXT("x_cm"), Pose.X);
+		Map->SetNumberField(TEXT("y_cm"), Pose.Y);
+		TArray<TSharedPtr<FJsonValue>> Cells;
+		const int32 Stride = FMath::Max(1, Slam->GetCells().Num() / 700);
+		int32 Index = 0;
+		for (const auto& Cell : Slam->GetCells())
+		{
+			if (++Index % Stride != 0 || Cells.Num() >= 700) continue;
+			const FVector2D Position(Cell.Key.X * UForkliftSlamComponent::CellCm, Cell.Key.Y * UForkliftSlamComponent::CellCm);
+			if (FVector2D::Distance(Position, Pose) > 1500.f) continue;
+			TSharedRef<FJsonObject> Point = MakeShared<FJsonObject>();
+			Point->SetNumberField(TEXT("x"), Position.X - Pose.X);
+			Point->SetNumberField(TEXT("y"), Position.Y - Pose.Y);
+			Point->SetNumberField(TEXT("v"), Cell.Value);
+			Cells.Add(MakeShared<FJsonValueObject>(Point));
+		}
+		Map->SetArrayField(TEXT("cells"), Cells);
+		Simulation->SetObjectField(TEXT("slam"), Map);
+	}
+	Payload->SetObjectField(TEXT("simulation"), Simulation);
+
 
 	TArray<AActor*> Pallets;
 	for (TActorIterator<APallet> It(GetWorld()); It; ++It) Pallets.Add(*It);

@@ -26,6 +26,7 @@ public:
 	bool ContainsPointExpanded(const FVector& WorldPoint, float ExpansionCm) const;
 	EForkliftSafetyZoneType GetZoneType() const { return ZoneType; }
 	float GetMaximumSpeedCmPerSec() const { return MaximumSpeedCmPerSec; }
+	void Configure(EForkliftSafetyZoneType Type, const FString& Label, const FVector& HalfSize, float SpeedCmPerSec);
 	const FString& GetZoneLabel() const { return ZoneLabel; }
 
 protected:

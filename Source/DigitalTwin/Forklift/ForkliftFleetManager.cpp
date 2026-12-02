@@ -140,10 +140,13 @@ void AForkliftFleetManager::ToggleFleetOperation(AAutomatedForklift* RequestingF
 	StagingLeadForklift = RequestingForklift;
 	if (!PrepareStagingOperation(RequestingForklift))
 	{
-		bStagingPreparationPending = true;
-		StagingPreparationStartSeconds = GetWorld()->GetTimeSeconds();
+		// The current one-floor Factory keeps stock on racks and has no three
+		// loose staging pallets. Deploy the workers visibly for independent patrol;
+		// a later Y press can retry staged delivery when supplies exist.
+		for (AAutomatedForklift* Worker : PatrolForklifts)
+			if (IsValid(Worker) && !Worker->IsNavigationActive()) Worker->ToggleNavigation();
 		bFleetMoving = true;
-		RequestingForklift->SetFleetOperationMessage(TEXT("팔레트 공급 구역과 빈 선반 위치를 확인하는 중"));
+		RequestingForklift->SetFleetOperationMessage(TEXT("편대 3대 배치 · 공급 팔레트 없음: 독립 순찰 중"));
 		return;
 	}
 	bFleetMoving = true;

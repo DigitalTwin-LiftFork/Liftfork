@@ -13,6 +13,18 @@ AForkliftSafetyZone::AForkliftSafetyZone()
 	ZoneVolume->SetGenerateOverlapEvents(false);
 }
 
+void AForkliftSafetyZone::Configure(EForkliftSafetyZoneType Type, const FString& Label, const FVector& HalfSize, float SpeedCmPerSec)
+{
+	ZoneType = Type;
+	ZoneLabel = Label;
+	MaximumSpeedCmPerSec = SpeedCmPerSec;
+	if (ZoneVolume)
+	{
+		ZoneVolume->SetBoxExtent(HalfSize);
+		ZoneVolume->ShapeColor = Type == EForkliftSafetyZoneType::NoEntry ? FColor(255, 50, 45) : FColor(30, 190, 255);
+	}
+}
+
 void AForkliftSafetyZone::OnConstruction(const FTransform& Transform)
 {
 	Super::OnConstruction(Transform);
