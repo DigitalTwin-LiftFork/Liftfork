@@ -155,9 +155,10 @@ class TransportTests(unittest.TestCase):
         self.floor_data(); receipt=self.c.inbound(dict(item='상자',mass_kg=150))
         with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
         self.data['pallets'].append(dict(id=receipt['pallet']))
+        next(s for s in self.data['slots'] if s['id']==receipt['bay']).update(occupied=True,pallet=receipt['pallet'])
         self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
         self.c.sync(copy.deepcopy(self.data))
-        job=self.c.create(dict(pallet=receipt['pallet'],destination='A-01'))['id']
+        job=next(j['id'] for j in self.c.rows() if j['pallet']==receipt['pallet'])
         with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
         self.c.cancel(job)
         self.assertEqual(self.c.archive(dict(kind='receipts'))['removed'],1)
@@ -196,8 +197,8 @@ class TransportTests(unittest.TestCase):
         self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
 
     def floor_data(self):
-        self.data['slots'] += [dict(id='INBOUND-01',kind='inbound',occupied=False,pallet='',blocked=False),
-                               dict(id='INBOUND-02',kind='inbound',occupied=False,pallet='',blocked=False),
+        self.data['slots'] += [dict(id='INBOUND-01-01',kind='inbound',occupied=False,pallet='',blocked=False),
+                               dict(id='INBOUND-02-01',kind='inbound',occupied=False,pallet='',blocked=False),
                                dict(id='OUTBOUND-01',kind='outbound',occupied=False,pallet='',blocked=False)]
         self.c.sync(copy.deepcopy(self.data))
 
@@ -213,8 +214,21 @@ class TransportTests(unittest.TestCase):
         self.data['pallets'].append(dict(id=first['pallet']))
         self.data['inbound_ack']=dict(id=first['id'],status='spawned',message='생성 완료')
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+
         self.assertEqual(next(x for x in self.c.state()['receipts'] if x['id']==first['id'])['status'],'spawned')
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+    def test_four_pallet_positions_per_inbound_bay(self):
+        self.floor_data()
+        self.data['slots'] = [slot for slot in self.data['slots'] if slot['id'] != 'INBOUND-02-01']
+        self.data['slots'] += [dict(id=f'INBOUND-01-{cell:02d}', kind='inbound',
+                                    occupied=False, pallet='', blocked=False) for cell in range(2, 5)]
+        self.data['slots'].append(dict(id='INBOUND-02-01', kind='inbound',
+                                       occupied=False, pallet='', blocked=False))
+        self.c.sync(copy.deepcopy(self.data))
+        receipts = [self.c.inbound(dict(item='load', mass_kg=150)) for _ in range(5)]
+        self.assertEqual([receipt['bay'] for receipt in receipts[:4]],
+                         [f'INBOUND-01-{cell:02d}' for cell in range(1, 5)])
+        self.assertEqual(receipts[4]['bay'], 'INBOUND-02-01')
 
     def test_inbound_validation_and_false_spawn(self):
         self.floor_data()
@@ -236,7 +250,7 @@ class TransportTests(unittest.TestCase):
         self.floor_data()
         job=self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))['id']
         with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='OUTBOUND-01'))
-        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='INBOUND-01'))
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='INBOUND-01-01'))
         self.data.update(loaded='P-001',ready=True)
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['job']['id'],job)
         self.data.update(loaded='',ready=False,report=dict(id=job,status='completed'))

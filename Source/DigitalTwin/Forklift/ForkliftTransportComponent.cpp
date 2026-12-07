@@ -435,27 +435,29 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 	const FVector Origin = Building.GetCenter();
 	const double FrontY = Building.Min.Y + 1300.f;
 	// Keep the central +/-6 m vehicle aisle and the east pedestrian walkway clear.
-	const double XOffsets[] = {-5500, -3400, -1300, 2500, 5100};
-	const TCHAR* Ids[] = {TEXT("INBOUND"), TEXT("INSPECTION"), TEXT("PRODUCTION"), TEXT("OUTBOUND"), TEXT("CHARGING")};
-	const TCHAR* Labels[] = {TEXT("입고장"), TEXT("검사·보류장"), TEXT("생산 투입장"), TEXT("출고장"), TEXT("충전·주차장")};
-	const TCHAR* Purposes[] = {TEXT("입고 팔레트 접수 및 집기 대기"), TEXT("검사 대기 및 보류품 분리"), TEXT("생산라인 자재 인계 및 작업 대기"), TEXT("완제품 출하 순서별 대기"), TEXT("작업 종료 후 주차 및 충전 대기")};
-	const FColor Colors[] = {FColor::Cyan, FColor::Orange, FColor::Green, FColor::Yellow, FColor(100, 160, 255)};
-	for (int32 I = 0; I < 5; ++I)
+	const double XOffsets[] = {-3700, 2500, 5100};
+	const TCHAR* Ids[] = {TEXT("INBOUND"), TEXT("OUTBOUND"), TEXT("CHARGING")};
+	const TCHAR* Labels[] = {TEXT("Inbound"), TEXT("Outbound"), TEXT("Charging")};
+	const TCHAR* Purposes[] = {TEXT("Six receiving bays, four pallet positions each"), TEXT("Outbound staging"), TEXT("Vehicle charging")};
+	const FColor Colors[] = {FColor::Cyan, FColor::Yellow, FColor(100, 160, 255)};
+	for (int32 I = 0; I < 3; ++I)
 	{
 		const FVector C(Origin.X + XOffsets[I], FrontY, Floor);
-		FactoryAreas.Add({Ids[I], Labels[I], Purposes[I], FBox(C - FVector(700, 700, 5), C + FVector(700, 700, 350)), Colors[I]});
+		FactoryAreas.Add({Ids[I], Labels[I], Purposes[I], FBox(C - FVector(I == 0 ? 3000 : 700, I == 0 ? 900 : 700, 5), C + FVector(I == 0 ? 3000 : 700, I == 0 ? 900 : 700, 350)), Colors[I]});
 	}
 	FBox Raw = Truck->RackRows[0]; Raw += Truck->RackRows[1]; Raw += Truck->RackRows[2];
 	FBox Finished = Truck->RackRows[3]; Finished += Truck->RackRows[4]; Finished += Truck->RackRows[5];
 	FactoryAreas.Add({TEXT("RAW"), TEXT("원자재 보관 A~C"), TEXT("원자재 팔레트 선반 보관 / 생산 공급"), Raw, FColor::Cyan});
 	FactoryAreas.Add({TEXT("FINISHED"), TEXT("완제품 보관 D~F"), TEXT("완제품 팔레트 선반 보관 / 출고 공급"), Finished, FColor::Yellow});
+	// Preserve the complete saved layout, including its numbered cell labels.
 	for (TActorIterator<AActor> It(GetWorld()); It; ++It)
+	{
 		if (It->ActorHasTag(TEXT("FactoryZoneLayout")))
 		{
 			bAreasBuilt = true;
-			UE_LOG(LogTemp, Log, TEXT("Factory zones loaded from saved map: 7 zones"));
 			return;
 		}
+	}
 	UStaticMesh* Cube = LoadObject<UStaticMesh>(nullptr, TEXT("/Engine/BasicShapes/Cube.Cube"));
 	UMaterialInterface* Yellow = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/DigitalTwin/FactoryAssets/M_Yellow.M_Yellow"));
 	UMaterialInterface* Green = LoadObject<UMaterialInterface>(nullptr, TEXT("/Game/DigitalTwin/FactoryAssets/M_Walkway.M_Walkway"));
@@ -490,23 +492,42 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 	};
 	for (int32 I = 0; I < FactoryAreas.Num(); ++I)
 	{
+
 		const FFactoryArea& Area = FactoryAreas[I];
 		const FVector C = Area.Bounds.GetCenter();
-		Sign(I < 5 ? Area.Id : I == 5 ? TEXT("RAW MATERIALS / A-C") : TEXT("FINISHED GOODS / D-F"),
-			FVector(C.X, I < 5 ? C.Y - 550 : Area.Bounds.Min.Y - 100, Floor + 200), Area.Color, 48.f);
-		if (I >= 5) continue;
+		Sign(I < 3 ? Area.Id : I == 3 ? TEXT("RAW MATERIALS / A-C") : TEXT("FINISHED GOODS / D-F"),
+			FVector(C.X, I < 3 ? C.Y - 550 : Area.Bounds.Min.Y - 100, Floor + 200), Area.Color, 48.f);
+		if (I >= 3) continue;
 		for (int32 Edge = 0; Edge < 4; ++Edge)
 		{
 			const bool bAcross = Edge < 2;
-			Box(FVector(C.X + (bAcross ? 0 : Edge == 2 ? -700 : 700), C.Y + (bAcross ? Edge == 0 ? -700 : 700 : 0), Floor + 1),
-				bAcross ? FVector(1400, 8, 2) : FVector(8, 1400, 2), I == 4 ? Green : Yellow);
+			const float HalfLength = I == 0 ? 3000.f : 700.f;
+			const float HalfDepth = I == 0 ? 900.f : 700.f;
+			Box(FVector(C.X + (bAcross ? 0 : Edge == 2 ? -HalfLength : HalfLength), C.Y + (bAcross ? Edge == 0 ? -HalfDepth : HalfDepth : 0), Floor + 1),
+				bAcross ? FVector(HalfLength * 2, 8, 2) : FVector(8, HalfDepth * 2, 2), I == 2 ? Green : Yellow);
 		}
 		// Two numbered pallet bays; the parking zone uses one wider vehicle bay.
-		const int32 BayCount = I == 4 ? 1 : 2;
+		const int32 BayCount = I == 0 ? 6 : I == 2 ? 1 : 2;
 		for (int32 Bay = 0; Bay < BayCount; ++Bay)
 		{
-			const double X = C.X + (BayCount == 1 ? 0 : Bay == 0 ? -300 : 300);
-			const float HalfWidth = BayCount == 1 ? 180.f : 90.f;
+			const double X = C.X + (BayCount == 6 ? (Bay - 2.5) * 1000 : BayCount == 1 ? 0 : Bay == 0 ? -300 : 300);
+			if (I == 0)
+			{
+				Sign(FString::Printf(TEXT("INBOUND-%02d"), Bay + 1), FVector(X, C.Y - 550, Floor + 110), Area.Color, 26.f);
+				for (int32 Cell = 0; Cell < 4; ++Cell)
+				{
+					const float CellX = X + (Cell % 2 == 0 ? -250.f : 250.f);
+					const float CellY = C.Y + (Cell < 2 ? -400.f : 400.f);
+					for (float Side : {-1.f, 1.f})
+					{
+						Box(FVector(CellX + Side * 85.f, CellY, Floor + 2), FVector(5, 180, 2), Yellow);
+						Box(FVector(CellX, CellY + Side * 90.f, Floor + 2), FVector(170, 5, 2), Yellow);
+					}
+					Sign(FString::Printf(TEXT("%02d-%02d"), Bay + 1, Cell + 1), FVector(CellX, CellY + 105.f, Floor + 55), Area.Color, 18.f);
+				}
+				continue;
+			}
+			const float HalfWidth = BayCount == 1 ? 180.f : BayCount == 6 ? 85.f : 90.f;
 			for (float Side : {-1.f, 1.f})
 			{
 				Box(FVector(X + Side * HalfWidth, C.Y + 100, Floor + 2), FVector(5, 400, 2), Yellow);
@@ -515,19 +536,32 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 			Sign(FString::Printf(TEXT("%s-%02d"), *Area.Id, Bay + 1), FVector(X, C.Y + 320, Floor + 70), Area.Color, 24.f);
 		}
 		// Place equipment along the rear edge, away from the pallet approach.
-		if (I == 1 || I == 2) Box(FVector(C.X, C.Y - 500, Floor + 55), FVector(350, 100, 110), Steel, true);
-		if (I == 4) Box(FVector(C.X, C.Y - 500, Floor + 65), FVector(100, 60, 130), Steel, true);
+		if (I == 2) Box(FVector(C.X, C.Y - 500, Floor + 65), FVector(100, 60, 130), Steel, true);
 	}
 	bAreasBuilt = true;
-	UE_LOG(LogTemp, Log, TEXT("Single-floor factory ready: 7 zones, 216 rack slots, central aisle preserved"));
+	UE_LOG(LogTemp, Log, TEXT("Single-floor factory ready: 5 zones, 216 rack slots, central aisle preserved"));
 }
 
 bool UForkliftTransportComponent::FindFloorBay(const FString& Id, FVector& Position) const
 {
     for (const FFactoryArea& Area : FactoryAreas)
-        for (int32 Bay = 1; Bay <= 2; ++Bay)
-            if ((Area.Id == TEXT("INBOUND") || Area.Id == TEXT("OUTBOUND")) && Id == FString::Printf(TEXT("%s-%02d"), *Area.Id, Bay))
-            { Position = FVector(Area.Bounds.GetCenter().X + (Bay == 1 ? -300.f : 300.f), Area.Bounds.GetCenter().Y + 100.f, ChargingFloorZ + 1.f); return true; }
+    {
+        if (Area.Id == TEXT("INBOUND"))
+        {
+            for (int32 Bay = 1; Bay <= 6; ++Bay)
+                for (int32 Cell = 1; Cell <= 4; ++Cell)
+                    if (Id == FString::Printf(TEXT("INBOUND-%02d-%02d"), Bay, Cell))
+                    {
+                        Position = FVector(Area.Bounds.GetCenter().X + (Bay - 3.5f) * 1000.f + (Cell % 2 ? -250.f : 250.f),
+                            Area.Bounds.GetCenter().Y + (Cell <= 2 ? -400.f : 400.f), ChargingFloorZ + 1.f);
+                        return true;
+                    }
+        }
+        if (Area.Id == TEXT("OUTBOUND"))
+            for (int32 Bay = 1; Bay <= 2; ++Bay)
+                if (Id == FString::Printf(TEXT("OUTBOUND-%02d"), Bay))
+                { Position = FVector(Area.Bounds.GetCenter().X + (Bay == 1 ? -300.f : 300.f), Area.Bounds.GetCenter().Y + 100.f, ChargingFloorZ + 1.f); return true; }
+    }
     return false;
 }
 
@@ -561,7 +595,7 @@ void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Co
     Actor->PalletId = FName(*Pallet); Actor->bHasCargo = true; Actor->CargoMassKg = Mass;
     Actor->Tags.Add(TEXT("TransportInbound"));
     Actor->FinishSpawning(Transform);
-    InboundStatus = TEXT("spawned"); InboundMessage = Bay + TEXT(" 상자 포함 팔레트 생성 완료 · 직접 집은 후 보관 운반을 등록하세요");
+    InboundStatus = TEXT("spawned"); InboundMessage = Bay + TEXT(" 팔레트 ID 저장 완료 · 연결된 선반의 빈칸으로 자동 입고 대기");
     UE_LOG(LogTemp,Log,TEXT("Inbound spawned: %s bay=%s cargo=%.1fkg"),*Pallet,*Bay,Mass);
 }
 
@@ -746,16 +780,19 @@ void UForkliftTransportComponent::Sync()
 			Slots.Add(MakeShared<FJsonValueObject>(Entry));
 		}
     for (const TCHAR* AreaId : {TEXT("INBOUND"), TEXT("OUTBOUND")})
-        for (int32 Bay = 1; Bay <= 2; ++Bay)
+        for (int32 Bay = 1; Bay <= (FString(AreaId) == TEXT("INBOUND") ? 6 : 2); ++Bay)
+        for (int32 Cell = 1; Cell <= (FString(AreaId) == TEXT("INBOUND") ? 4 : 1); ++Cell)
         {
-            const FString Id = FString::Printf(TEXT("%s-%02d"), AreaId, Bay);
+            const FString Id = FString(AreaId) == TEXT("INBOUND")
+                ? FString::Printf(TEXT("INBOUND-%02d-%02d"), Bay, Cell)
+                : FString::Printf(TEXT("OUTBOUND-%02d"), Bay);
             FVector Position; if (!FindFloorBay(Id, Position)) continue;
             FString Occupant;
             for (AActor* Pallet : Pallets)
             {
                 if (Truck->IsSupportedPallet(Pallet)) continue;
                 const FVector P = Pallet->GetActorLocation();
-                if (FMath::Abs(P.X-Position.X) <= 140 && FMath::Abs(P.Y-Position.Y) <= 180 && FMath::Abs(P.Z-Position.Z) <= 20)
+                if (FMath::Abs(P.X-Position.X) <= (FString(AreaId) == TEXT("INBOUND") ? 85.f : 140.f) && FMath::Abs(P.Y-Position.Y) <= (FString(AreaId) == TEXT("INBOUND") ? 90.f : 180.f) && FMath::Abs(P.Z-Position.Z) <= 20)
                 { Occupant=PalletId(Pallet); Locations.Add(Pallet,Id); }
             }
             TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
@@ -1061,6 +1098,22 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             if (Vehicle->IsNavigationActive()) Vehicle->StopNavigation();
             const int32 Row = Work.Source.IsEmpty() ? INDEX_NONE : Work.Source[0] - TCHAR('A');
             const int32 Slot = FCString::Atoi(*Work.Source.Mid(2)) - 1;
+            if (Work.Source.StartsWith(TEXT("INBOUND-")))
+            {
+                const auto* Slam = Vehicle->FindComponentByClass<UForkliftSlamComponent>();
+                if (!Slam || !Slam->IsTrackingFresh(Now))
+                {
+                    Work.Message = TEXT("입고 운반 준비: 안정적인 LiDAR / SLAM 추적 대기");
+                    continue;
+                }
+                if (!Vehicle->StartNavigationToSelectedPallet(Target, true))
+                { Fail(TEXT("Inbound pickup could not start: ") + Vehicle->GetNavigationStatus()); continue; }
+                Work.Status = TEXT("picking");
+                Work.bStartedPickup = true;
+                Work.Message = TEXT("Navigating to inbound pallet");
+                Work.StageStarted = Now;
+                continue;
+            }
             if (Work.Source.Len() != 4 || Row < 0 || Row >= 6 || Slot < 0 || Slot >= 36)
             { Fail(TEXT("출발 선반 번호 오류")); continue; }
             Vehicle->GoToStation(Row, Slot);
@@ -1091,6 +1144,20 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             }
             if (Vehicle->GetAutoPickupState() == EAutoPickupState::Complete && Vehicle->IsSupportedPallet(Target))
             {
+                if (Work.Destination.StartsWith(TEXT("OUTBOUND-")))
+                {
+                    FVector Position;
+                    if (!FindFloorBay(Work.Destination, Position) || IsFloorBayBlocked(Position, Target))
+                    { Fail(TEXT("Outbound bay is blocked")); continue; }
+                    const FVector LoadOffset = Vehicle->GetActorTransform().InverseTransformPosition(Target->GetActorLocation());
+                    FVector Goal = Position - FRotator(0, -90, 0).RotateVector(FVector(LoadOffset.X, LoadOffset.Y, 0));
+                    Goal.Z = Vehicle->GetActorLocation().Z;
+                    Vehicle->GoToServicePoint(Goal, true);
+                    if (!Vehicle->IsNavigationActive()) { Fail(Vehicle->GetNavigationStatus()); continue; }
+                    Work.Status = TEXT("moving"); Work.Message = TEXT("Moving to outbound bay");
+                    Work.StageStarted = Now;
+                    continue;
+                }
                 const int32 Row = Work.Destination.IsEmpty() ? INDEX_NONE : Work.Destination[0] - TCHAR('A');
                 const int32 Slot = FCString::Atoi(*Work.Destination.Mid(2)) - 1;
                 if (Work.Destination.Len() != 4 || Row < 0 || Row >= 6 || Slot < 0 || Slot >= 36)
@@ -1099,8 +1166,10 @@ void UForkliftTransportComponent::UpdateAutoJobs()
                 Work.Status = TEXT("moving"); Work.Message = TEXT("팔레트 적재 확인 · 목적지 이동 중");
                 Work.StageStarted = Now;
             }
-            else if (Vehicle->GetAutoPickupState() == EAutoPickupState::Failed || (Vehicle->GetAutoPickupState() == EAutoPickupState::Stopped && !Vehicle->IsNavigationActive()))
-                Fail(TEXT("자동 집기 실패: ") + Vehicle->GetAutoPickupStatus());
+			else if (Vehicle->GetAutoPickupState() == EAutoPickupState::Failed)
+				Fail(TEXT("자동 집기 실패: ") + Vehicle->GetAutoPickupStatus());
+			else if (Vehicle->GetAutoPickupState() == EAutoPickupState::Stopped && !Vehicle->IsNavigationActive())
+				Fail(TEXT("팔레트 접근 주행 실패: ") + Vehicle->GetNavigationStatus());
             else Work.Message = Vehicle->GetNavigationStatus() + TEXT(" / ") + Vehicle->GetAutoPickupStatus();
             continue;
         }
@@ -1113,14 +1182,25 @@ void UForkliftTransportComponent::UpdateAutoJobs()
                     Vehicle->RackDropPhase == AAutomatedForklift::ERackDropPhase::Stow ? TEXT("withdrawing") : TEXT("unloading");
                 Work.Message = Vehicle->GetNavigationStatus();
             }
-            else if (Work.bStartedDrop && !Vehicle->HasSupportedPallet() && !Vehicle->IsNavigationActive())
+            else if (Work.Destination.StartsWith(TEXT("OUTBOUND-")) && Vehicle->TransportPhase != AAutomatedForklift::ETransportPhase::None)
             {
-                Work.Status = TEXT("completed"); Work.Message = TEXT("선반 하역 및 포크 회수 완료"); Work.bTerminal = true;
+                Work.bStartedDrop = true;
+                Work.Status = Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::BackOut ? TEXT("withdrawing") : TEXT("unloading");
+                Work.Message = Vehicle->GetNavigationStatus();
             }
-            else if (!Vehicle->HasSupportedPallet()) Fail(TEXT("목적지 도착 전 팔레트 지지 상실"));
+            else if ((Work.bStartedDrop || Work.Destination.StartsWith(TEXT("OUTBOUND-"))) && !Vehicle->HasSupportedPallet() && !Vehicle->IsNavigationActive() && Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::None)
+            {
+                Work.Status = TEXT("completed"); Work.Message = TEXT("목적지 하역 및 포크 회수 완료"); Work.bTerminal = true;
+            }
+            else if (!Vehicle->HasSupportedPallet())
+			{
+				if (Work.MissingSupportSince < 0.f) Work.MissingSupportSince = Now;
+				if (Now - Work.MissingSupportSince > 1.5f) Fail(TEXT("목적지 도착 전 팔레트 지지 상실"));
+				else Work.Message = TEXT("팔레트 지지 재확인 중");
+			}
             else if (!Vehicle->IsNavigationActive() && !Vehicle->HasPendingWorkStation() && Now - Work.StageStarted > 5.f)
                 Fail(TEXT("목적지 이동 중단: ") + Vehicle->GetNavigationStatus());
-            else Work.Message = Vehicle->GetNavigationStatus();
+            else { Work.MissingSupportSince = -1.f; Work.Message = Vehicle->GetNavigationStatus(); }
         }
     }
 }

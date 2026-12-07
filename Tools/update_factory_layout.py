@@ -64,48 +64,52 @@ def sign(text, x, y, z, color, size=48):
     counts['signs'] += 1
 
 
-zones = [
-    ('INBOUND',-5500,(0,255,255,255)),
-    ('INSPECTION',-3400,(255,165,0,255)),
-    ('PRODUCTION',-1300,(0,255,0,255)),
-    ('OUTBOUND',2500,(255,255,0,255)),
-    ('CHARGING',5100,(100,160,255,255)),
-]
-for index,(name,xoffset,color) in enumerate(zones):
+zones = [('INBOUND', -3700, (0,255,255,255), 6),
+         ('OUTBOUND', 2500, (255,255,0,255), 2),
+         ('CHARGING', 5100, (100,160,255,255), 3)]
+for index,(name,xoffset,color,bay_count) in enumerate(zones):
     x,y=origin.x+xoffset,front_y
     sign(name,x,y-550,floor+200,color)
+    half_length=3000 if name=='INBOUND' else 700
+    half_depth=900 if name=='INBOUND' else 700
     for edge in range(4):
         across=edge<2
-        box(name+'_Boundary_'+str(edge),x+(0 if across else -700 if edge==2 else 700),
-            y+(-700 if edge==0 else 700 if edge==1 else 0),floor+1,
-            1400 if across else 8,8 if across else 1400,2,
-            'Walkway' if index==4 else 'Yellow')
-    bay_count=3 if index==4 else 2
+        box(name+'_Boundary_'+str(edge),x+(0 if across else -half_length if edge==2 else half_length),
+            y+(-half_depth if edge==0 else half_depth if edge==1 else 0),floor+1,
+            half_length*2 if across else 8,8 if across else half_depth*2,2,
+            'Walkway' if name=='CHARGING' else 'Yellow')
     for bay in range(bay_count):
-        bx=x+((bay-1)*500 if index==4 else -300 if bay==0 else 300)
-        halfwidth=180 if index==4 else 90
+        bx=x+((bay-2.5)*1000 if name=='INBOUND' else
+              (bay-1)*500 if name=='CHARGING' else -300 if bay==0 else 300)
+        if name=='INBOUND':
+            sign('INBOUND-%02d'%(bay+1),bx,y-550,floor+110,color,26)
+            for cell in range(4):
+                cell_x=bx+(-250 if cell%2==0 else 250)
+                cell_y=y+(-400 if cell<2 else 400)
+                for side in [-1,1]:
+                    box('INBOUND_%02d_%02d_Edge'%(bay+1,cell+1),cell_x+side*85,cell_y,floor+2,5,180,2)
+                    box('INBOUND_%02d_%02d_Edge'%(bay+1,cell+1),cell_x,cell_y+side*90,floor+2,170,5,2)
+                sign('%02d-%02d'%(bay+1,cell+1),cell_x,cell_y+105,floor+55,color,18)
+            continue
+        halfwidth=180 if name=='CHARGING' else 85 if name=='INBOUND' else 90
         for side in [-1,1]:
             box(name+'_BayEdge',bx+side*halfwidth,y+100,floor+2,5,400,2)
             box(name+'_BayEdge',bx,y+100+side*200,floor+2,halfwidth*2,5,2)
         sign(name+'-%02d'%(bay+1),bx,y+320,floor+70,color,24)
-    if index in [1,2]:
-        box(name+'_Workbench',x,y-500,floor+55,350,100,110,'Steel',True)
-    if index==4:
+    if name=='CHARGING':
         for station in range(3):
-            x=origin.x+xoffset+(station-1)*500
-            name='CHARGING' if station==1 else 'CHARGING_SIDE'+str(station)
-            box(name+'_Charger',x,y-500,floor+65,100,60,130,'Steel',True)
-            box(name+'_ChargerPanel',x,y-467,floor+90,70,4,45,'Walkway')
-            box(name+'_StatusLight',x,y-500,floor+140,22,22,15,'Walkway')
-            box(name+'_DockPad',x,y+100,floor+1.2,340,380,1,'Walkway')
-            # Conductive ground contacts; the painted rectangle itself supplies no power.
+            cx=origin.x+xoffset+(station-1)*500
+            station_name='CHARGING' if station==1 else 'CHARGING_SIDE'+str(station)
+            box(station_name+'_Charger',cx,y-500,floor+65,100,60,130,'Steel',True)
+            box(station_name+'_ChargerPanel',cx,y-467,floor+90,70,4,45,'Walkway')
+            box(station_name+'_StatusLight',cx,y-500,floor+140,22,22,15,'Walkway')
+            box(station_name+'_DockPad',cx,y+100,floor+1.2,340,380,1,'Walkway')
             for side in [-1,1]:
-                box(name+'_ContactRail',x+side*30,y+100,floor+4,12,80,4,'SafetyOrange')
-            box(name+'_DockArrow',x,y+240,floor+2,8,100,2,'Yellow')
-            box(name+'_CableConduit',x,y-190,floor+2,8,580,2,'Steel')
+                box(station_name+'_ContactRail',cx+side*30,y+100,floor+4,12,80,4,'SafetyOrange')
+            box(station_name+'_DockArrow',cx,y+240,floor+2,8,100,2,'Yellow')
+            box(station_name+'_CableConduit',cx,y-190,floor+2,8,580,2,'Steel')
             for side in [-1,1]:
-                box(name+'_GuardPost',x+side*230,y-500,floor+45,20,20,90,'Yellow',True)
-
+                box(station_name+'_GuardPost',cx+side*230,y-500,floor+45,20,20,90,'Yellow',True)
 for rows,text,color in [('012','RAW MATERIALS / A-C',(0,255,255,255)),('345','FINISHED GOODS / D-F',(255,255,0,255))]:
     bounds=[]
     for actor in all_actors:
@@ -166,7 +170,7 @@ for actor in editor.get_all_level_actors():
         editor.destroy_actor(actor)
 remaining=[a for a in editor.get_all_level_actors() if a.get_class().get_name()=='Pallet']
 assert sum(bool(a.get_editor_property('has_cargo')) for a in remaining)==shelf_loaded_before
-assert counts['signs']==18
+assert counts['signs']==40
 for actor in editor.get_all_level_actors():
     if actor.get_class().get_name()=='AutomatedForklift':
         actor.get_editor_property('transport_coordinator').set_editor_property('battery_time_scale',1.0)

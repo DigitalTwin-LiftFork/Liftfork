@@ -805,6 +805,8 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 			else if (BlockingStaticObstacle)
 			{
 				SafetyInterlockStatus = FString::Printf(TEXT("정적 장애물 안전 정지: %s"), *GetNameSafe(BlockingStaticObstacle));
+				if (SafetyInterlockStatus != LastLoggedSafetyInterlockStatus)
+					UE_LOG(LogTemp, Warning, TEXT("[RACK_BLOCK] actor=%s label=%s at=%s truck=%s yaw=%.1f"), *GetNameSafe(BlockingStaticObstacle), *BlockingStaticObstacle->GetActorLabel(), *BlockingStaticObstacle->GetActorLocation().ToString(), *GetActorLocation().ToString(), GetActorRotation().Yaw);
 				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
 				RequestedSpeedCmPerSec = 0.f;
 			}
@@ -2361,15 +2363,15 @@ void AAutomatedForklift::ToggleAutoPickup()
 		// a fresh RGB-D pair after the camera has moved with the carriage.
 		FVector Center, Extent; AutoPickupSelectedPallet->GetActorBounds(true, Center, Extent);
 		const float ForkBottom = FMath::Min(LeftForkCollision->Bounds.GetBox().Min.Z, RightForkCollision->Bounds.GetBox().Min.Z);
-		const float Desired = LiftCm + Center.Z - Extent.Z + 2.f - ForkBottom;
-		if (!FMath::IsFinite(Desired) || Desired > RequiredLiftStrokeCm || Desired < -5.f)
+		float Desired = 0.f;
+		if (!GetPickupPrepositionLift(AutoPickupSelectedPallet.Get(), Desired))
 		{
 			CancelAutoPickup(TEXT("선택 파레트의 예비 촬영 높이가 리프트 범위 밖입니다"), true);
 			return;
 		}
 		// A small negative ground offset means the fork is already near the
 		// support, rather than an instruction to drive below the stroke.
-		PickupPrepositionLiftTarget = Desired < 0.f ? LiftCm : Desired;
+		PickupPrepositionLiftTarget = Desired;
 		bPickupPrepositionLift = FMath::Abs(PickupPrepositionLiftTarget - LiftCm) > 3.f;
 		PickupPrepositionLastLift = LiftCm;
 		PickupPrepositionLastProgressTime = GetWorld()->GetTimeSeconds();
@@ -2779,6 +2781,85 @@ void AAutomatedForklift::UpdateDepthForOpeningDetection()
 	OpeningDetection.FrontYawErrorRad=FMath::Atan2(RightDepth-LeftDepth,FMath::Max(1.f,(OpeningDetection.RightCenter.X-OpeningDetection.LeftCenter.X)*Optical/Focal));
 }
 
+bool AAutomatedForklift::TrySelectedPalletDepthDetection()
+{
+	const APallet* Pallet = Cast<APallet>(AutoPickupSelectedPallet.Get());
+	if (!Pallet || !ForkCarriage || !bDepthFrameValid || DepthFrameId != SensorFrameId ||
+		LatestDepthCm.Num() != PalletSensorWidthPx * PalletSensorHeightPx) return false;
+	const int32 W = PalletSensorWidthPx, H = PalletSensorHeightPx;
+	const float Focal = W / (2.f * FMath::Tan(FMath::DegreesToRadians(PalletSensorFieldOfViewDeg * .5f)));
+	const FTransform PalletFrame = Pallet->GetActorTransform();
+	const FVector Axis = Pallet->GetActorForwardVector();
+	const float Side = FVector::DotProduct(DepthFrameCameraTransform.GetLocation() - Pallet->GetActorLocation(), Axis) >= 0.f ? 1.f : -1.f;
+	const auto Project = [&](const FVector& Local, FVector2D& Pixel, float& Optical)->bool
+	{
+		const FVector Camera = DepthFrameCameraTransform.InverseTransformPosition(PalletFrame.TransformPosition(Local));
+		Optical = Camera.X;
+		if (Optical < DepthMinimumCm || Optical > DepthMaximumCm) return false;
+		Pixel = FVector2D(W * .5f + Camera.Y * Focal / Optical, H * .5f - Camera.Z * Focal / Optical);
+		return Pixel.X >= 8.f && Pixel.X < W - 8.f && Pixel.Y >= 8.f && Pixel.Y < H - 8.f;
+	};
+	struct FDepthOpening { FVector2D Pixel; FVector World; float Optical = 0.f, HoleDepth = 0.f, RimDepth = 0.f; };
+	FDepthOpening Openings[2];
+	for (int32 Index = 0; Index < 2; ++Index)
+	{
+		const float Y = Index == 0 ? -27.5f : 27.5f;
+		const FVector LocalCenter(Side * 54.f, Y, 8.f);
+		Openings[Index].World = PalletFrame.TransformPosition(LocalCenter);
+		float RimOptical = 0.f;
+		FVector2D RimPixel;
+		if (!Project(LocalCenter, Openings[Index].Pixel, Openings[Index].Optical) ||
+			!Project(FVector(Side * 54.f, Y, 17.f), RimPixel, RimOptical)) return false;
+		const auto DepthAt = [&](const FVector2D& Pixel)->float
+		{
+			const int32 X = FMath::Clamp(FMath::RoundToInt(Pixel.X), 0, W - 1);
+			const int32 YPixel = FMath::Clamp(FMath::RoundToInt(Pixel.Y), 0, H - 1);
+			return LatestDepthCm[YPixel * W + X];
+		};
+		Openings[Index].HoleDepth = DepthAt(Openings[Index].Pixel);
+		Openings[Index].RimDepth = DepthAt(RimPixel);
+		if (!FMath::IsFinite(Openings[Index].HoleDepth) || !FMath::IsFinite(Openings[Index].RimDepth) ||
+			FMath::Abs(Openings[Index].RimDepth - RimOptical) > 35.f ||
+			Openings[Index].HoleDepth < Openings[Index].RimDepth + 8.f) return false;
+	}
+	if (Openings[0].Pixel.X > Openings[1].Pixel.X) Swap(Openings[0], Openings[1]);
+	const float FrontDepth = (Openings[0].RimDepth + Openings[1].RimDepth) * .5f;
+	const FTransform ForkFrame = ForkCarriage->GetComponentTransform();
+	OpeningDetection = FOpeningDetection();
+	OpeningDetection.bValid = OpeningDetection.bDepthValid = OpeningDetection.bControlEligible = true;
+	OpeningDetection.Confidence = .9f;
+	OpeningDetection.TimestampSeconds = GetWorld()->GetTimeSeconds();
+	OpeningDetection.LeftCenter = Openings[0].Pixel;
+	OpeningDetection.RightCenter = Openings[1].Pixel;
+	const float HalfWidthPx = 22.5f * Focal / FrontDepth;
+	const float HalfHeightPx = 7.f * Focal / FrontDepth;
+	OpeningDetection.LeftExtent = OpeningDetection.RightExtent = FVector2D(HalfWidthPx, HalfHeightPx);
+	OpeningDetection.LeftOpeningCenterInForkCm = ForkFrame.InverseTransformPosition(Openings[0].World);
+	OpeningDetection.RightOpeningCenterInForkCm = ForkFrame.InverseTransformPosition(Openings[1].World);
+	OpeningDetection.OpeningCenterInForkCm = (OpeningDetection.LeftOpeningCenterInForkCm + OpeningDetection.RightOpeningCenterInForkCm) * .5f;
+	OpeningDetection.LeftMeasuredOpeningHeightCm = OpeningDetection.RightMeasuredOpeningHeightCm = OpeningDetection.MeasuredOpeningHeightCm = 14.f;
+	OpeningDetection.LeftMeasuredOpeningWidthCm = OpeningDetection.RightMeasuredOpeningWidthCm = OpeningDetection.MeasuredOpeningWidthCm = 45.f;
+	OpeningDetection.FrontOpticalDepthCm = OpeningDetection.EstimatedDistanceCm = OpeningDetection.MonocularDistanceCm = FrontDepth;
+	OpeningDetection.FrontRayDistanceCm = FVector::Distance(DepthFrameCameraTransform.GetLocation(), (Openings[0].World + Openings[1].World) * .5f);
+	OpeningDetection.EstimatedLateralCm = OpeningDetection.OpeningCenterInForkCm.Y;
+	OpeningDetection.EstimatedHeightCm = OpeningDetection.OpeningCenterInForkCm.Z;
+	OpeningDetection.DepthOpeningContrastCm = FMath::Min(Openings[0].HoleDepth - Openings[0].RimDepth, Openings[1].HoleDepth - Openings[1].RimDepth);
+	const float DesiredYaw = (-Axis * Side).Rotation().Yaw;
+	OpeningDetection.FrontYawErrorRad = FMath::DegreesToRadians(FMath::FindDeltaAngleDegrees(DesiredYaw, GetActorRotation().Yaw));
+	LastTrackedOpeningDetection = OpeningDetection;
+	LastTrackedOpeningTime = OpeningDetection.TimestampSeconds;
+	LastTrackedActorLocation = GetActorLocation();
+	LastTrackedOpeningSeparationPx = Openings[1].Pixel.X - Openings[0].Pixel.X;
+	LockedTargetMissFrames = 0;
+	LastVisionSuccessSensorFrameId = SensorFrameId;
+	bLastVisionHadValidPair = true;
+	LastVisionStageStatus = TEXT("selected pallet openings verified by synchronized SceneDepth");
+	UE_LOG(LogTemp, Log, TEXT("[R16HD_DEPTH_PICKUP] frame=%d front=%.1f holes=%.1f/%.1f rim=%.1f/%.1f lateral=%.1f yaw=%.1f"), SensorFrameId, FrontDepth,
+		Openings[0].HoleDepth, Openings[1].HoleDepth, Openings[0].RimDepth, Openings[1].RimDepth,
+		OpeningDetection.EstimatedLateralCm, FMath::RadiansToDegrees(OpeningDetection.FrontYawErrorRad));
+	return true;
+}
+
 void AAutomatedForklift::ProcessOpeningVision()
 {
 	if (!PalletSensorRenderTarget || !GetWorld()) return;
@@ -3081,6 +3162,7 @@ void AAutomatedForklift::ProcessOpeningVision()
 	}
 	if(Best<MinimumOpeningConfidence)
 	{
+		if (bAutoNeedsAnalysis && bDepthAvailable && TrySelectedPalletDepthDetection()) return;
 		// A component inside the predicted target ROI with valid depth is useful
 		// partial evidence for reacquisition, but never sufficient to move or to
 		// overwrite the locked target geometry.
@@ -3639,8 +3721,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		AutoSteerInput = FMath::FInterpConstantTo(LastAppliedSteerInput, DesiredSteer, DeltaSeconds, AutoApproachSteerRatePerSecond);
 		const float NearScale = FMath::Clamp(AutoChassisAdvanceNeededCm / 90.f, .25f, 1.f);
 		const float SpeedScale = AutoApproachMaximumSpeedCmPerSec / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec);
-		AutoDriveInput = bTurnInPlace ? 0.f : FMath::Min(AutoApproachSpeedScale * NearScale, SpeedScale);
-		if (bTurnInPlace) DriveInput = 0.f;
+		AutoDriveInput = bTurnInPlace ? 5.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec) : FMath::Min(AutoApproachSpeedScale * NearScale, SpeedScale);
 		const float Now = GetWorld()->GetTimeSeconds();
 		if (ControlDetection.EstimatedDistanceCm < AutoApproachLastProgressDistanceCm - 4.f) { AutoApproachLastProgressDistanceCm = ControlDetection.EstimatedDistanceCm; AutoApproachLastProgressTime = Now; }
 		// At the capped 5 cm/s command the drivetrain needs more than a single
@@ -4127,7 +4208,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		return;
 	#endif
 	}
-	if (AutoPickupState == EAutoPickupState::Lifting) { AutoLiftInput = AutoLiftSpeedScale; float Rise = 0.f; bLastPhysicalPalletContact = HasPhysicalPalletLift(Rise); LastPhysicalPalletRiseCm = Rise; AutoPickupStatus = bLastPhysicalPalletContact ? TEXT("인양 중 — 파레트 물리 접촉 확인") : TEXT("인양 중 — 파레트 지지 접촉 확인 대기"); if (bLastPhysicalPalletContact) { AutoLiftInput = 0.f; SetAutoPickupState(EAutoPickupState::Complete, FString::Printf(TEXT("파레트 물리 접촉 및 상승 %.1fcm 확인"), Rise)); } else if (LiftCm >= AutoLiftStartCm + AutoTestLiftCm || AutoPickupStateElapsed > 5.f) CancelAutoPickup(TEXT("포크는 상승했으나 파레트 상승을 확인하지 못함"), true); }
+	if (AutoPickupState == EAutoPickupState::Lifting) { AutoLiftInput = AutoLiftSpeedScale; float Rise = 0.f; bLastPhysicalPalletContact = HasPhysicalPalletLift(Rise); LastPhysicalPalletRiseCm = Rise; AutoPickupStatus = bLastPhysicalPalletContact ? TEXT("인양 중 — 파레트 물리 접촉 확인") : TEXT("인양 중 — 파레트 지지 접촉 확인 대기"); if (bLastPhysicalPalletContact && Rise >= 12.f && AutoPickupStateElapsed >= .5f) { AutoLiftInput = 0.f; SetAutoPickupState(EAutoPickupState::Complete, FString::Printf(TEXT("파레트 물리 접촉 및 상승 %.1fcm 확인"), Rise)); } else if (LiftCm >= AutoLiftStartCm + AutoTestLiftCm + 10.f || AutoPickupStateElapsed > 5.f) CancelAutoPickup(TEXT("포크는 상승했으나 파레트 상승을 확인하지 못함"), true); }
 
 	// The RGB-D/reach implementation above is the active state machine.
 }

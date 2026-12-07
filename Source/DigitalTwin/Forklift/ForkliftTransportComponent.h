@@ -58,6 +58,7 @@ private:
         TWeakObjectPtr<AAutomatedForklift> Vehicle;
         TWeakObjectPtr<AActor> Target;
         float StageStarted = 0.f;
+		float MissingSupportSince = -1.f;
         bool bStartedPickup = false, bStartedDrop = false, bTerminal = false;
     };
     TMap<FString, FAutoTransportJob> AutoJobs;

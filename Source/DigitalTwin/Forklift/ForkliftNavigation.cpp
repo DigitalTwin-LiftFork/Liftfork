@@ -62,7 +62,8 @@ void AAutomatedForklift::BeginTransportUnload(int32 StationIndex)
 void AAutomatedForklift::UpdateTransportAutomation(float Dt)
 {
  const bool bSupported = bIsLoaded && !SupportedLoadActors.IsEmpty();
- if (!bSupported && TransportPhase == ETransportPhase::None) bTransportHeightAdjusted = false;
+ if (!bSupported && TransportPhase == ETransportPhase::None && !bNavigationActive && PendingWorkStation == INDEX_NONE)
+	bTransportHeightAdjusted = false;
  if (TransportPhase == ETransportPhase::None && !bTransportHeightAdjusted && !IsAutoPickupMotionActive() &&
      !bNavigationActive && FMath::IsNearlyZero(LiftInput) &&
      GetWorld()->GetTimeSeconds() >= TransportPickupRetryAt &&
@@ -341,6 +342,32 @@ void AAutomatedForklift::StopNavigation()
 	NavigationStatus = TEXT("자동 탐색 중지");
 }
 
+bool AAutomatedForklift::GetPickupPrepositionLift(AActor* Pallet, float& OutLift) const
+{
+	if (!IsValid(Pallet) || !LeftForkCollision || !RightForkCollision) return false;
+	// Fit the full tine into the opening, not against the pallet's floor-facing
+	// underside. Ground pallets can be reachable at zero lift even when the
+	// old underside + 2 cm estimate would require a negative lift stroke.
+	float OpeningBottom, OpeningTop;
+	if (const APallet* Standard = Cast<APallet>(Pallet))
+	{
+		OpeningBottom = Standard->GetActorTransform().TransformPosition(FVector(0, 0, 1.f)).Z;
+		OpeningTop = Standard->GetForkSupportSurfaceWorldZ();
+	}
+	else if (Pallet->IsA<AWoodPallet>())
+	{
+		OpeningBottom = Pallet->GetActorTransform().TransformPosition(FVector(0, 0, 1.75f)).Z;
+		OpeningTop = Pallet->GetActorTransform().TransformPosition(FVector(0, 0, 11.75f)).Z;
+	}
+	else return false;
+	const FBox Left = LeftForkCollision->Bounds.GetBox(), Right = RightForkCollision->Bounds.GetBox();
+	const float MinLift = FMath::Max(0.f, LiftCm + OpeningBottom + .5f - FMath::Min(Left.Min.Z, Right.Min.Z));
+	const float MaxLift = FMath::Min(RequiredLiftStrokeCm, LiftCm + OpeningTop - .5f - FMath::Max(Left.Max.Z, Right.Max.Z));
+	if (!FMath::IsFinite(MinLift) || !FMath::IsFinite(MaxLift) || MinLift > MaxLift) return false;
+	OutLift = (MinLift + MaxLift) * .5f;
+	return true;
+}
+
 bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet, bool bMonitorAssigned)
 {
 	const auto* Slam = FindComponentByClass<UForkliftSlamComponent>();
@@ -354,20 +381,35 @@ bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet, bool bM
 	// The shelf height is handled after arrival, before RGB-D search; do not
 	// reject a selected pallet simply because it is above the chassis.
 	if (!LeftForkCollision || !RightForkCollision) { NavigationStatus = TEXT("포크 높이를 확인할 수 없습니다"); return false; }
-	FVector BoundsCenter, BoundsExtent; Pallet->GetActorBounds(true, BoundsCenter, BoundsExtent);
-	const float ForkBottom = FMath::Min(LeftForkCollision->Bounds.GetBox().Min.Z, RightForkCollision->Bounds.GetBox().Min.Z);
-	const float PlannedLift = LiftCm + (BoundsCenter.Z - BoundsExtent.Z + 2.f - ForkBottom);
-	if (!FMath::IsFinite(PlannedLift) || PlannedLift > RequiredLiftStrokeCm || PlannedLift < -5.f)
+	float PlannedLift = 0.f;
+	if (!GetPickupPrepositionLift(Pallet, PlannedLift))
 	{ NavigationStatus = TEXT("선택한 파레트의 예비 높이가 리프트 범위 밖입니다"); return false; }
 	FVector Axis = Pallet->GetActorForwardVector().GetSafeNormal2D();
 	if (Axis.IsNearlyZero()) { NavigationStatus = TEXT("대상 삽입면 방향을 확인할 수 없습니다"); return false; }
 	const float Side = FVector::DotProduct(GetActorLocation() - PalletPosition, Axis) >= 0.f ? 1.f : -1.f;
 	const FVector Outward = Axis * Side;
 	const FVector StagingWorld = PalletPosition + Outward * 400.f;
+	// Keep one world-to-map transform for the entire assigned pickup route.
+	// Re-anchoring it from drifting SLAM estimates each frame moves a fixed
+	// map goal in world space and eventually makes the route unreachable.
+	FactoryPoseGeneration = Slam->GetMapGeneration();
+	FactoryMapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - Slam->GetPredictedYaw();
+	const FVector2D WorldPosition(GetActorLocation().X, GetActorLocation().Y);
+	FactoryMapOriginInWorld = WorldPosition - NavRotate(BodyPose(Slam, NavigationSensor), FactoryMapToWorldYaw);
+	bUsingFactoryOdometry = true;
 	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*Slam);
 	const FVector WorldDelta = StagingWorld - GetActorLocation();
 	const FVector2D StagingMap = GetNavigationMapPose() + NavRotate(FVector2D(WorldDelta.X, WorldDelta.Y), -MapToWorldYaw);
-	if (!SetNavigationGoalInMap(StagingMap) || !bNavigationActive || !bNavigationGoalSet) return false;
+	// The staging point is an explicit factory task. Plan through checked floor
+	// aisles even when the SLAM grid has not explored the distant inbound bay.
+	bNavigationPickupTask = true;
+	NavigationPickupTarget = Pallet;
+	if (!SetNavigationGoalInMap(StagingMap) || !bNavigationActive || !bNavigationGoalSet)
+	{
+		bNavigationPickupTask = false;
+		NavigationPickupTarget.Reset();
+		return false;
+	}
 	// The generic map-click goal is snapped to a 40 cm cell centre.  Keep the
 	// pallet staging point precise and replan so that grid quantisation does not
 	// leave a lateral offset before the final heading alignment.
@@ -463,7 +505,7 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 	// A new command must recheck the current fork height. The previous transport
 	// attempt can have marked this adjusted even if the fork was raised afterward.
 	if (!bResumingPendingRequest) bTransportHeightAdjusted = false;
-	if (bIsLoaded && !bTransportHeightAdjusted && LiftCm > 60.f)
+	if (bIsLoaded && !bTransportHeightAdjusted)
 	{
 		StopNavigation();
 		CancelAutoPickup(TEXT("구역 이동 선택"), false);
@@ -474,8 +516,8 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 		TransportPhaseElapsed = 0.f;
 		TransportSupportLossSeconds = 0.f;
 		bTransportPickupContactPending = false;
-		NavigationStatus = FString::Printf(TEXT("%s 이동 준비: 적재 포크를 운반 높이로 낮추는 중"), *WorkStationLabel(Index));
-		UE_LOG(LogTemp, Log, TEXT("Work station %d waiting for loaded fork to lower from %.1f cm"), Index, LiftCm);
+		NavigationStatus = FString::Printf(TEXT("%s 이동 준비: 적재 포크를 운반 높이 25cm로 조절 중"), *WorkStationLabel(Index));
+		UE_LOG(LogTemp, Log, TEXT("Work station %d waiting for loaded fork travel height from %.1f cm"), Index, LiftCm);
 		return;
 	}
 	if (bResumingPendingRequest && bIsLoaded && LiftCm > 60.f)
@@ -500,6 +542,14 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 	}
 	if (Slot != INDEX_NONE)
 	{
+		if (bIsLoaded && NavigationSensor)
+		{
+			FactoryPoseGeneration = Slam->GetMapGeneration();
+			FactoryMapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - Slam->GetPredictedYaw();
+			const FVector2D WorldPosition(GetActorLocation().X, GetActorLocation().Y);
+			FactoryMapOriginInWorld = WorldPosition - NavRotate(BodyPose(Slam, NavigationSensor), FactoryMapToWorldYaw);
+			bUsingFactoryOdometry = true;
+		}
 		const TOptional<FBox>& Bay = RackBayDecks[Index][Slot % RackBayCount];
 		if (!Bay.IsSet() || !NavigationSensor)
 		{
@@ -513,7 +563,10 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 		double BestDistance = TNumericLimits<double>::Max();
 		for (const float Side : {-1.f, 1.f})
 		{
-			const FVector Candidate((Side < 0.f ? Bay->Min.X : Bay->Max.X) + Side * (Radius + 160.f),
+			// Leave room for the carried pallet and the turning arc before the
+			// rack. The rack-drop controller advances the load after alignment.
+			const float Standoff = Radius + (bIsLoaded ? 310.f : 160.f);
+			const FVector Candidate((Side < 0.f ? Bay->Min.X : Bay->Max.X) + Side * Standoff,
 				Bay->GetCenter().Y, Origin.Z);
 			const double Distance = FVector::DistSquared2D(Candidate, Origin);
 			if (Distance >= BestDistance || !IsFactoryAisleClear(Candidate, Radius)) continue;
@@ -528,6 +581,8 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 			NavigationStatus = TEXT("선반 앞 이동 불가: 통로가 막혀 있습니다");
 			return;
 		}
+		UE_LOG(LogTemp, Warning, TEXT("[RACK_APPROACH] station=%d slot=%d from=%s goal=%s heading=%.1f bay=%s"),
+			Index, Slot, *Origin.ToString(), *RackApproach.WorldPosition.ToString(), FMath::RadiansToDegrees(RackApproach.Heading), *Bay->ToString());
 	}
 	ActiveRackSlot = Slot;
 	const bool bGoalAccepted = SetNavigationGoalInMap(Slot == INDEX_NONE ? Station.Position : RackApproach.Position, Index);
@@ -806,7 +861,7 @@ bool AAutomatedForklift::PlanNavigationRoute(FVector2D Start)
 	const auto* S = FindComponentByClass<UForkliftSlamComponent>();
 	NavigationRoute.Reset();
 	if (!S) return false;
-	const bool bFactoryRoute = (FactoryServiceGoal.IsSet() || bFleetPickupGoal) || ActiveWorkStation != INDEX_NONE || (!bNavigationGoalIsManual && HasFactoryRackRows());
+	const bool bFactoryRoute = (FactoryServiceGoal.IsSet() || bFleetPickupGoal || bNavigationPickupTask) || ActiveWorkStation != INDEX_NONE || (!bNavigationGoalIsManual && HasFactoryRackRows());
 	const FVector WorldStart = GetActorLocation();
 	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*S);
 	const float HalfWidth = GetNavigationHalfWidth();
@@ -899,7 +954,8 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 {
 	const auto* TrackingSlam = FindComponentByClass<UForkliftSlamComponent>();
 	const double FrameTime = GetWorld()->GetTimeSeconds();
-	if (TrackingSlam && NavigationSensor && NavigationSensor->bScanEnabled && TrackingSlam->IsTrackingFresh(FrameTime))
+	if (TrackingSlam && NavigationSensor && NavigationSensor->bScanEnabled && TrackingSlam->IsTrackingFresh(FrameTime) &&
+		!(bNavigationActive && bUsingFactoryOdometry && (bNavigationPickupTask || (ActiveWorkStation != INDEX_NONE && bIsLoaded))))
 	{
 		FactoryPoseGeneration = TrackingSlam->GetMapGeneration();
 		FactoryMapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - TrackingSlam->GetPredictedYaw();
@@ -942,6 +998,18 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	}
 	const auto* S=FindComponentByClass<UForkliftSlamComponent>();
 	const float Now=GetWorld()->GetTimeSeconds();
+	if (S && bUsingFactoryOdometry && (bNavigationPickupTask || (ActiveWorkStation != INDEX_NONE && bIsLoaded)) &&
+		NavigationMapGeneration != S->GetMapGeneration())
+	{
+		// The assigned pickup route is anchored to the simulator's world pose.
+		// A SLAM reset invalidates its occupancy map, not that fixed transform.
+		NavigationMapGeneration = S->GetMapGeneration();
+		FactoryPoseGeneration = NavigationMapGeneration;
+		NavigationRoute.Reset();
+		NavigationReplanTime = 0.f;
+		NavigationProgressTime = Now;
+		UE_LOG(LogTemp, Warning, TEXT("[FACTORY_NAV] SLAM map reset; continuing fixed world transport route"));
+	}
 	if (S && NavigationMapGeneration != S->GetMapGeneration() && FactoryServiceGoal.IsSet())
 	{
 		const FVector Goal = FactoryServiceGoal.GetValue(); const bool Unload = bServiceUnload; StopNavigation(); GoToServicePoint(Goal, Unload); return;
@@ -979,8 +1047,12 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		StopNavigation(); NavigationStatus=TEXT("중지: 센서 꺼짐 또는 지도 초기화"); return;
 	}
 	const bool bTrackingFresh = S->IsTrackingFresh(Now);
-	const bool bFactoryNavigation = HasFactoryRackRows() && ((FactoryServiceGoal.IsSet() || bFleetPickupGoal) || ActiveWorkStation != INDEX_NONE || !bNavigationGoalIsManual);
-	const bool bUseFactoryOdometry = bAllowSimulatorPoseFallback && !bTrackingFresh && bFactoryNavigation && FactoryPoseGeneration == S->GetMapGeneration();
+	const bool bFactoryNavigation = HasFactoryRackRows() && ((FactoryServiceGoal.IsSet() || bFleetPickupGoal || bNavigationPickupTask) || ActiveWorkStation != INDEX_NONE || !bNavigationGoalIsManual);
+	// Explicit pallet approach requires centimetre-level staging accuracy.
+	// In the factory simulation, anchor it to the simulator pose; the drifting
+	// SLAM map otherwise reports arrival hundreds of centimetres early.
+	const bool bUseFactoryOdometry = bAllowSimulatorPoseFallback && bFactoryNavigation && FactoryPoseGeneration == S->GetMapGeneration() &&
+		(bNavigationPickupTask || (ActiveWorkStation != INDEX_NONE && bIsLoaded) || !bTrackingFresh);
 	if (bUsingFactoryOdometry != bUseFactoryOdometry)
 	{
 		bUsingFactoryOdometry = bUseFactoryOdometry;
@@ -1066,8 +1138,9 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		NavigationStatus = TEXT("주행 대기: 포크를 팔레트 끝까지 넣은 뒤 운반 높이로 올리세요");
 		return;
 	}
-	const float TransportHeightLimit = bCarryingLoad ? 60.f : 20.f;
-	if (LiftCm > TransportHeightLimit || (!bCarryingLoad && ReachCm > 3.f) ||
+	const bool bDeliveryHeightPrepared = ActiveWorkStation != INDEX_NONE && bTransportHeightAdjusted;
+	const float TransportHeightLimit = bCarryingLoad || bDeliveryHeightPrepared ? 60.f : 20.f;
+	if (LiftCm > TransportHeightLimit || (!bCarryingLoad && !bDeliveryHeightPrepared && ReachCm > 3.f) ||
 		!FMath::IsNearlyZero(LiftInput) || !FMath::IsNearlyZero(ReachInput) || !FMath::IsNearlyZero(SideShiftInput))
 	{
 		StopNavigation();
@@ -1118,7 +1191,16 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	// corrections when we are already on the pallet's approach centreline.
 	const float StagingHeadingMap = FMath::UnwindRadians(NavigationPickupHeadingWorldRad - (FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*S)));
 	const FVector2D StagingError = NavRotate(NavigationGoal - Pose, -StagingHeadingMap);
-	const bool bPickupStagingCorridor = bNavigationPickupTask && StagingError.X >= -15.f && StagingError.X <= 60.f && FMath::Abs(StagingError.Y) <= 10.f;
+	bool bPickupStagingCorridor = bNavigationPickupTask && StagingError.X >= -15.f && StagingError.X <= 60.f && FMath::Abs(StagingError.Y) <= 10.f;
+	bool bPalletApproachWindow = false;
+	if (bNavigationPickupTask && NavigationPickupTarget.IsValid())
+	{
+		const FVector PalletLocal = GetActorTransform().InverseTransformPosition(NavigationPickupTarget->GetActorLocation());
+		const float HeadingError = FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw)));
+		bPalletApproachWindow = PalletLocal.X >= 250.f && PalletLocal.X <= 500.f &&
+			FMath::Abs(PalletLocal.Y) <= 35.f && HeadingError <= FMath::DegreesToRadians(20.f);
+		bPickupStagingCorridor |= bPalletApproachWindow;
+	}
 	if (bNavigationGoalSet && (bPickupStagingCorridor || (!bNavigationPickupTask && (FactoryServiceGoal.IsSet() ? FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 1.5f : FVector2D::Distance(Pose,NavigationGoal) < 70.f))))
 	{
 		if (bNavigationGoalIsManual)
@@ -1130,13 +1212,15 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 				if (MonitorPickupTarget.Get() != PickupTarget && (!PickupController || PickupController->GetSelectedWorkTarget() != PickupTarget))
 				{ StopNavigation(); NavigationStatus = TEXT("선택 대상이 바뀌어 자동 집기를 중지했습니다"); return; }
 				const float HeadingError = FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw));
-				if (FMath::Abs(HeadingError) > FMath::DegreesToRadians(3.f))
+				if (FMath::Abs(HeadingError) > FMath::DegreesToRadians(bPalletApproachWindow ? 20.f : 3.f))
 				{
 					if (bBridgingScan) { NavigationStatus = TEXT("파레트 정면 정렬 대기: LiDAR 위치 확인 중"); return; }
 					const float TurnRate = FMath::Clamp(FMath::RadiansToDegrees(HeadingError) * 2.f, -15.f, 15.f);
 					if (WouldForkRotationHitFixedObstacle(TurnRate * Dt))
 					{ StopNavigation(); NavigationStatus = TEXT("파레트 정면 정렬 중지: 회전 경로에 장애물"); return; }
 					SteerInput = TurnRate / FMath::Max(1.f, Motion.SteeringRateDegPerSec);
+					// Steering alone cannot rotate this kinematic forklift at rest.
+					DriveInput = 8.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec);
 					NavigationStatus = FString::Printf(TEXT("선택 파레트 정면 정렬 %.1f도"), FMath::RadiansToDegrees(HeadingError));
 					return;
 				}
@@ -1229,16 +1313,20 @@ FollowNavigationRoute:
 	// world angle and can have a different zero, so use the SLAM heading to
 	// rotate a map-frame route point into the vehicle's local scan frame.
 	FVector2D LookAhead=NavigationRoute[0];
-    // Follow up to 150 cm along a straight segment; retain the corner waypoint.
+    // Look farther down a clear straight aisle so the speed planner can
+    // choose cruise speed without repeatedly braking for nearby grid cells.
     for (int32 I=1; I<NavigationRoute.Num(); ++I)
     {
         if (I>1 && FVector2D::DotProduct((NavigationRoute[I]-NavigationRoute[I-1]).GetSafeNormal(),
             (NavigationRoute[I-1]-NavigationRoute[I-2]).GetSafeNormal())<.95) break;
         LookAhead=NavigationRoute[I];
-        if (FVector2D::Distance(Pose,LookAhead)>=(FactoryServiceGoal.IsSet() ? 400.f : 150.f)) break;
+        if (FVector2D::Distance(Pose,LookAhead)>=(FactoryServiceGoal.IsSet() ? 400.f : 350.f)) break;
     }
-    const float HeadingNow = GetNavigationHeading(*S);
+    const float HeadingNow = bUsingFactoryOdometry
+		? FMath::UnwindRadians(FMath::DegreesToRadians(GetActorRotation().Yaw) - FactoryMapToWorldYaw)
+		: GetNavigationHeading(*S);
     if (FactoryServiceGoal.IsSet() && FVector2D::Distance(Pose, NavigationGoal) < 200.f) LookAhead = NavigationGoal;
+	if (ActiveRackSlot != INDEX_NONE && FVector2D::Distance(Pose, NavigationGoal) < 150.f) LookAhead = NavigationGoal;
     FVector2D Target=NavRotate(LookAhead-Pose,-HeadingNow);
     if (FactoryServiceGoal.IsSet() && FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 800.f)
     {
@@ -1303,15 +1391,25 @@ FollowNavigationRoute:
 	const float ChargeCruise = FactoryServiceGoal.IsSet() && TransportCoordinator && !bBridgingScan && S->GetConfidence() >= .65f ?
 		FMath::Clamp(TransportCoordinator->ChargingReturnCruiseCmPerSec, 30.f, Motion.ForwardSpeedCmPerSec) : 0.f;
 	float Best=-BIG_NUMBER, BestSpeed=0.f, BestRate=0.f;
-	// Reverse is only a short staging-distance correction when the selected
-	// pallet goal is already behind the chassis, not a general reverse route.
-	const bool bAllowStagingReverse = bNavigationPickupTask && FVector2D::Distance(Pose, NavigationGoal) < 160.f && Target.X < -5.f;
+	// Normal route travel must approach the pallet fork-first. Reverse is
+	// reserved for the separate, collision-checked recovery manoeuvre.
+	const float CruiseSpeed = !bBridgingScan && S->GetConfidence() >= .65f && Target.X > 200.f &&
+		FMath::Abs(Target.Y) < Target.X * .4f &&
+		FVector2D::Distance(Pose, NavigationGoal) > 400.f
+		? FMath::Min(120.f, Motion.ForwardSpeedCmPerSec) : 0.f;
+	// Immediately after a physical pickup the fork tips and load are inside
+	// the bay. A short, checked withdrawal creates room for a forward turn.
+	const bool bAllowLoadedWithdrawal = bCarryingLoad && !bNavigationPickupTask &&
+		FVector::Dist2D(GetActorLocation(), AutoInsertionStartLocation) < 300.f && Target.X < -5.f;
+	const bool bAllowRackAlignment = bCarryingLoad && ActiveRackSlot != INDEX_NONE &&
+		FVector2D::Distance(Pose, NavigationGoal) < 200.f &&
+		FMath::Abs(FMath::UnwindRadians(RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(8.f);
 	for (const int32 HorizonSteps : {25, 8})
 	{
-		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f})
+		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f, CruiseSpeed})
 		for (float Steering : {-1.f, -.5f, 0.f, .5f, 1.f})
 		{
-			if (Speed == 0.f || (Speed < 0.f && !bAllowStagingReverse && !FactoryServiceGoal.IsSet())) continue;
+			if (Speed == 0.f || (Speed < 0.f && !FactoryServiceGoal.IsSet() && !bAllowLoadedWithdrawal && !bAllowRackAlignment)) continue;
 			if (FactoryServiceGoal.IsSet())
 			{
 				const float DockSpeedLimit = DockRemainingCm < 8.f ? 2.f : DockRemainingCm < 30.f ? 8.f : DockRemainingCm < 100.f ? 30.f : DockRemainingCm < 200.f ? 60.f : FMath::Max(60.f, ChargeCruise);
@@ -1352,11 +1450,17 @@ FollowNavigationRoute:
 					: (ActiveRackSlot == INDEX_NONE ? WorkStations[ActiveWorkStation].Heading :
 						RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw) + HeadingNow);
 				const float Error = FMath::Abs(FMath::UnwindRadians(DesiredHeading - HeadingNow - A));
-				FinalHeadingPenalty = Error * 100.f;
+				FinalHeadingPenalty = Error * (ActiveRackSlot != INDEX_NONE ? 400.f : 100.f);
 			}
 			if (FactoryServiceHeading.IsSet() && FVector2D::Distance(Pose, NavigationGoal) < 200.f)
 				FinalHeadingPenalty = FMath::Abs(FMath::UnwindRadians(FMath::DegreesToRadians(FactoryServiceHeading.GetValue() - GetActorRotation().Yaw) - A)) * (Target.Size() < 60.f ? 30.f : 10.f);
-			const float Score=(Target.Size()-Remaining.Size())-Heading*30.f-FMath::Abs(Rate)*.1f-PivotPenalty-FinalHeadingPenalty;
+			if (bNavigationPickupTask && FVector2D::Distance(Pose, NavigationGoal) < 300.f)
+				FinalHeadingPenalty = FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw) - A)) * 100.f;
+			// When the route starts behind the truck, forward motion must first
+			// make a turning arc. Reward reducing the heading error enough to
+			// outweigh the temporary increase in distance to that waypoint.
+			const float HeadingWeight = (bNavigationPickupTask || bCarryingLoad) && Target.X < -100.f ? 600.f : 30.f;
+			const float Score=(Target.Size()-Remaining.Size())-Heading*HeadingWeight-FMath::Abs(Rate)*.1f-PivotPenalty-FinalHeadingPenalty;
 			if (Score>Best) { Best=Score; BestSpeed=Speed; BestRate=Rate; }
 		}
 			if (Best != -BIG_NUMBER) break;
@@ -1408,9 +1512,10 @@ FollowNavigationRoute:
 	if (bNavigationPickupTask && Now - NavigationPickupDiagnosticTime >= 1.f)
 	{
 		NavigationPickupDiagnosticTime = Now;
-		UE_LOG(LogTemp, Log, TEXT("[TARGET_NAV] target=%s distance=%.1f speed=%.1f rate=%.1f"), *GetNameSafe(NavigationPickupTarget.Get()), FVector2D::Distance(Pose, NavigationGoal), BestSpeed, BestRate);
+		UE_LOG(LogTemp, Log, TEXT("[TARGET_NAV] target=%s distance=%.1f local=(%.1f,%.1f) headingError=%.1f speed=%.1f rate=%.1f"), *GetNameSafe(NavigationPickupTarget.Get()), FVector2D::Distance(Pose, NavigationGoal), Target.X, Target.Y,
+			FMath::RadiansToDegrees(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))), BestSpeed, BestRate);
 	}
-	NavigationStatus=FString::Printf(TEXT("%s: 전진 %.0fcm/s / 조향 %.0f°/s"),bUsingFactoryOdometry ? TEXT("Factory 위치로 주행") : (bNavigationGoalIsManual ? TEXT("목표 주행") : TEXT("랜덤 순찰")),BestSpeed,BestRate);
+	NavigationStatus=FString::Printf(TEXT("%s: %s %.0fcm/s / 조향 %.0f°/s"),bUsingFactoryOdometry ? TEXT("Factory 위치로 주행") : (bNavigationGoalIsManual ? TEXT("목표 주행") : TEXT("랜덤 순찰")),BestSpeed < 0.f ? TEXT("후진") : TEXT("전진"),FMath::Abs(BestSpeed),BestRate);
 }
 
 bool AAutomatedForklift::SelectExplorationGoal(FVector2D Start)

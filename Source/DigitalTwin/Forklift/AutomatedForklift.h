@@ -477,6 +477,7 @@ public:
 
 	void ToggleAutoPickup();
 	bool StartNavigationToSelectedPallet(AActor* Pallet, bool bMonitorAssigned = false);
+	bool GetPickupPrepositionLift(AActor* Pallet, float& OutLift) const;
 
 		bool IsNavigationActive() const { return bNavigationActive || RackDropPhase != ERackDropPhase::Idle; }
 	static FBox2D NavigationButtonRect(float Height) { return FBox2D(FVector2D(24.f,Height-154.f),FVector2D(264.f,Height-112.f)); }
@@ -886,6 +887,7 @@ private:
 	void ProcessOpeningVision();
 	bool ReadSynchronizedDepthFrame();
 	void UpdateDepthForOpeningDetection();
+	bool TrySelectedPalletDepthDetection();
 	void SaveVisionTransitionArtifacts(const TArray<FColor>& Pixels, bool bValidFrame);
 	void SaveRgbExposureSweepArtifact(const TArray<FColor>& Pixels, float ExposureBias, int32 CaptureId, const FString& CaptureKind) const;
 
