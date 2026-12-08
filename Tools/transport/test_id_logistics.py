@@ -11,7 +11,7 @@ class IdLogisticsTests(unittest.TestCase):
         self.data = dict(session='test', ready=False, loaded='', pallets=[],
                          simulation={'fleet': [{'id': 1, 'loaded': ''}]}, slots=[])
         for zone, letter in enumerate('ABCDEF', 1):
-            self.data['slots'] += [dict(id=f'INBOUND-{zone:02d}-{cell:02d}', kind='inbound', occupied=False, pallet='') for cell in range(1, 5)]
+            self.data['slots'] += [dict(id=f'INBOUND-{zone:02d}-{cell:02d}', kind='inbound', occupied=False, pallet='') for cell in range(1, 3)]
             self.data['slots'] += [dict(id=f'{letter}-{cell:02d}', occupied=False, pallet='') for cell in range(1, 5)]
         self.data['slots'] += [dict(id=f'OUTBOUND-{n:02d}', kind='outbound', occupied=False, pallet='') for n in (1, 2)]
         self.sync()
@@ -25,8 +25,8 @@ class IdLogisticsTests(unittest.TestCase):
     def slot(self, key):
         return next(s for s in self.data['slots'] if s['id'] == key)
 
-    def receive(self, zone):
-        r = self.c.inbound(dict(item='test cargo', mass_kg=100, zone=zone))
+    def receive(self, zone, priority=1):
+        r = self.c.inbound(dict(item='test cargo', mass_kg=100, zone=zone, priority=priority))
         self.data['pallets'].append(dict(id=r['pallet']))
         self.slot(r['bay']).update(occupied=True, pallet=r['pallet'])
         self.data['inbound_ack'] = dict(id=r['id'], status='spawned')
@@ -43,8 +43,8 @@ class IdLogisticsTests(unittest.TestCase):
         self.sync()
         self.assertEqual(len(self.c.rows()), 6)
 
-    def test_selected_zone_has_four_positions_no_spillover(self):
-        for _ in range(4):
+    def test_selected_zone_has_two_positions_no_spillover(self):
+        for _ in range(2):
             self.assertTrue(self.c.inbound(dict(item='cargo', mass_kg=10, zone=2))['bay'].startswith('INBOUND-02-'))
         with self.assertRaises(ValueError):
             self.c.inbound(dict(item='cargo', mass_kg=10, zone=2))
@@ -67,10 +67,39 @@ class IdLogisticsTests(unittest.TestCase):
         self.assertEqual(self.c.rows()[0]['pallet'], r['pallet'])
 
     def test_same_row_multiple_receipts_get_distinct_destinations(self):
-        for _ in range(4):
+        for _ in range(2):
             self.receive(1)
-        self.assertEqual(len({j['destination'] for j in self.c.rows()}), 4)
+        self.assertEqual(len({j['destination'] for j in self.c.rows()}), 2)
         self.assertEqual(len(self.sync()['auto_jobs']), 1)
+
+    def test_three_vehicles_dispatch_inbound_and_outbound_without_overbooking(self):
+        self.data['simulation']['fleet'] = [{'id': n, 'loaded': ''} for n in (1, 2, 3)]
+        self.sync()
+        first = self.receive(1)
+        second = self.receive(2)
+        self.slot('C-01').update(occupied=True, pallet='STORED-01')
+        self.data['pallets'].append(dict(id='STORED-01'))
+        self.c.db.execute("INSERT INTO receipts(id,pallet,item,mass,bay,session,status,created) VALUES(?,?,?,?,?,?,?,?)",
+                          ('receipt-stored', 'STORED-01', 'stored cargo', 100, 'INBOUND-03-01', 'test', 'spawned', 1))
+        self.c.db.commit()
+        self.sync()
+        self.c.outbound(dict(receipt_id='receipt-stored', priority=2))
+        jobs = self.sync()['auto_jobs']
+        self.assertEqual({j['vehicle_id'] for j in jobs}, {1, 2, 3})
+        self.assertEqual({j['pallet'] for j in jobs}, {first['pallet'], second['pallet'], 'STORED-01'})
+        self.assertEqual(len({j['destination'] for j in jobs}), 3)
+
+    def test_priority_orders_waiting_jobs_before_vehicle_assignment(self):
+        self.data['simulation']['fleet'] = [{'id': n, 'loaded': ''} for n in (1, 2, 3)]
+        self.data['battery'] = {'percent': 10}
+        self.sync()
+        normal = self.receive(1)
+        low = self.receive(2, priority=0)
+        high = self.receive(3, priority=2)
+        self.data['battery']['percent'] = 100
+        jobs = self.sync()['auto_jobs']
+        self.assertEqual({j['pallet']: j['vehicle_id'] for j in jobs},
+                         {high['pallet']: 1, normal['pallet']: 2, low['pallet']: 3})
 
     def test_id_roundtrip_and_physical_completion_verification(self):
         receipt = self.receive(3)
@@ -79,9 +108,9 @@ class IdLogisticsTests(unittest.TestCase):
         self.slot(job['destination']).update(occupied=True, pallet=receipt['pallet'])
         self.data['auto_reports'] = [dict(id=job['id'], status='completed')]
         self.sync()
-        request = self.c.outbound(dict(pallet=' ' + receipt['pallet'].lower() + ' '))
+        request = self.c.outbound(dict(receipt_id=receipt['id']))
         with self.assertRaises(ValueError):
-            self.c.outbound(dict(pallet=receipt['pallet']))
+            self.c.outbound(dict(receipt_id=receipt['id']))
         self.assertEqual(request['destination'], 'OUTBOUND-01')
         assigned = self.sync()['auto_jobs']
         self.assertEqual(len(assigned), 1)
@@ -98,9 +127,9 @@ class IdLogisticsTests(unittest.TestCase):
         self.slot('OUTBOUND-02')['occupied'] = True
         self.sync()
         for key in ['P-001', 'unknown']:
-            with self.assertRaises(ValueError): self.c.outbound(dict(pallet=key))
+            with self.assertRaises(ValueError): self.c.outbound(dict(receipt_id=key))
         self.c.seen = 0
-        with self.assertRaises(ValueError): self.c.outbound(dict(pallet='P-001'))
+        with self.assertRaises(ValueError): self.c.outbound(dict(receipt_id='P-001'))
 
     def test_receipt_id_and_job_survive_server_restart(self):
         with tempfile.TemporaryDirectory() as directory:

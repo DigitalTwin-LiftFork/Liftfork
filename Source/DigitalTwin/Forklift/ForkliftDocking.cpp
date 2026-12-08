@@ -145,6 +145,12 @@ void AAutomatedForklift::UpdateDockingRoute(float Dt)
 {
     DriveInput=SteerInput=0.f;
     if (!FactoryServiceGoal.IsSet()) return;
+    const float ArrivalDistance = bServiceUnload ? 15.f : 1.5f;
+    const float ArrivalYaw = bServiceUnload ? 8.f : (TransportCoordinator ? TransportCoordinator->ContactYawToleranceDeg : 3.f);
+    const float CurrentGoalDistance = FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue());
+    const float CurrentGoalAngle = FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, FactoryServiceHeading.GetValue()));
+    if (CurrentGoalDistance <= ArrivalDistance && CurrentGoalAngle <= ArrivalYaw)
+    { const bool Unload = bServiceUnload; StopNavigation(); if (Unload) BeginTransportUnload(INDEX_NONE); else NavigationStatus=TEXT("충전 접점 정렬 완료"); return; }
     if (DockingRoute.IsEmpty() && FMath::Abs(CurrentForwardSpeedCmPerSec) > 1.f) { NavigationStatus=TEXT("충전 도킹 경로 준비: 정차 중"); return; }
     if (DockingRoute.IsEmpty() && !PlanDockingRoute()) { StopNavigation(); NavigationStatus=TEXT("충전 도킹 중단: 차량 회전 반경으로 통과할 정렬 경로가 없음"); return; }
     const float Direction=DockingRoute[DockingRouteIndex].Direction;
@@ -165,7 +171,7 @@ void AAutomatedForklift::UpdateDockingRoute(float Dt)
     }
     const float GoalDistance=FVector::Dist2D(GetActorLocation(),FactoryServiceGoal.GetValue());
     const float GoalAngle=FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw,FactoryServiceHeading.GetValue()));
-    if (End==DockingRoute.Num()-1 && GoalDistance<1.5f && GoalAngle<=(TransportCoordinator ? TransportCoordinator->ContactYawToleranceDeg : 3.f))
+    if (End==DockingRoute.Num()-1 && GoalDistance<=ArrivalDistance && GoalAngle<=ArrivalYaw)
     { const bool Unload = bServiceUnload; StopNavigation(); if (Unload) BeginTransportUnload(INDEX_NONE); else NavigationStatus=TEXT("충전 접점 정렬 완료"); return; }
     if (FVector::Dist2D(DockingProgressPosition,GetActorLocation())>5.f) { DockingProgressPosition=GetActorLocation(); DockingProgressTime=GetWorld()->GetTimeSeconds(); }
     if (GetWorld()->GetTimeSeconds()-DockingProgressTime>10.f)

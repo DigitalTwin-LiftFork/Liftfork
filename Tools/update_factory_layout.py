@@ -72,18 +72,17 @@ for index,(name,xoffset,color,bay_count) in enumerate(zones):
     sign(name,x,y-550,floor+200,color)
     half_length=3000 if name=='INBOUND' else 700
     half_depth=900 if name=='INBOUND' else 700
-    for edge in range(4):
-        across=edge<2
-        box(name+'_Boundary_'+str(edge),x+(0 if across else -half_length if edge==2 else half_length),
-            y+(-half_depth if edge==0 else half_depth if edge==1 else 0),floor+1,
-            half_length*2 if across else 8,8 if across else half_depth*2,2,
-            'Walkway' if name=='CHARGING' else 'Yellow')
+    if name=='INBOUND':
+        line_y=y-400
+        for side in [-1,1]:
+            box(name+'_Boundary',x,line_y+side*300,floor+1,6000,5,2)
+            box(name+'_Boundary',x+side*3000,line_y,floor+1,5,600,2)
     for bay in range(bay_count):
         bx=x+((bay-2.5)*1000 if name=='INBOUND' else
               (bay-1)*500 if name=='CHARGING' else -300 if bay==0 else 300)
         if name=='INBOUND':
             sign('INBOUND-%02d'%(bay+1),bx,y-550,floor+110,color,26)
-            for cell in range(4):
+            for cell in range(2):
                 cell_x=bx+(-250 if cell%2==0 else 250)
                 cell_y=y+(-400 if cell<2 else 400)
                 for side in [-1,1]:
@@ -91,10 +90,6 @@ for index,(name,xoffset,color,bay_count) in enumerate(zones):
                     box('INBOUND_%02d_%02d_Edge'%(bay+1,cell+1),cell_x,cell_y+side*90,floor+2,170,5,2)
                 sign('%02d-%02d'%(bay+1,cell+1),cell_x,cell_y+105,floor+55,color,18)
             continue
-        halfwidth=180 if name=='CHARGING' else 85 if name=='INBOUND' else 90
-        for side in [-1,1]:
-            box(name+'_BayEdge',bx+side*halfwidth,y+100,floor+2,5,400,2)
-            box(name+'_BayEdge',bx,y+100+side*200,floor+2,halfwidth*2,5,2)
         sign(name+'-%02d'%(bay+1),bx,y+320,floor+70,color,24)
     if name=='CHARGING':
         for station in range(3):
@@ -106,7 +101,6 @@ for index,(name,xoffset,color,bay_count) in enumerate(zones):
             box(station_name+'_DockPad',cx,y+100,floor+1.2,340,380,1,'Walkway')
             for side in [-1,1]:
                 box(station_name+'_ContactRail',cx+side*30,y+100,floor+4,12,80,4,'SafetyOrange')
-            box(station_name+'_DockArrow',cx,y+240,floor+2,8,100,2,'Yellow')
             box(station_name+'_CableConduit',cx,y-190,floor+2,8,580,2,'Steel')
             for side in [-1,1]:
                 box(station_name+'_GuardPost',cx+side*230,y-500,floor+45,20,20,90,'Yellow',True)

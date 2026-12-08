@@ -68,6 +68,26 @@ class TransportTests(unittest.TestCase):
         self.c.sync(copy.deepcopy(self.data))
         self.assertIsNone(self.c.state()['slots'][0]['reserved_by'])
 
+    def test_auto_job_pause_resume_and_drop_guard(self):
+        self.c.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) "
+                          "VALUES('auto-1','P-001','D-20','picking',0,0,'auto','A-01',1)")
+        self.c.db.commit()
+        self.c.pause('auto-1')
+        self.assertEqual(self.c.state()['jobs'][0]['pause_requested'], 1)
+        self.c.pause('auto-1', resume=True)
+        self.assertEqual(self.c.state()['jobs'][0]['pause_requested'], 0)
+        self.c.db.execute("UPDATE jobs SET status='unloading' WHERE id='auto-1'")
+        with self.assertRaises(ValueError):
+            self.c.pause('auto-1')
+
+    def test_monitor_control_ack(self):
+        command = self.c.control({'action': 'map'})
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['control_command']['id'], command['id'])
+        with self.assertRaises(ValueError):
+            self.c.control({'action': 'pickup'})
+        self.data['control_ack'] = command['id']
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['control_command'])
+
     def test_offline_blocks_creation(self):
         self.c.seen = time.time() - 6
         with self.assertRaises(ValueError):
@@ -217,7 +237,7 @@ class TransportTests(unittest.TestCase):
 
         self.assertEqual(next(x for x in self.c.state()['receipts'] if x['id']==first['id'])['status'],'spawned')
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
-    def test_four_pallet_positions_per_inbound_bay(self):
+    def test_two_pallet_positions_per_inbound_bay(self):
         self.floor_data()
         self.data['slots'] = [slot for slot in self.data['slots'] if slot['id'] != 'INBOUND-02-01']
         self.data['slots'] += [dict(id=f'INBOUND-01-{cell:02d}', kind='inbound',
@@ -225,10 +245,10 @@ class TransportTests(unittest.TestCase):
         self.data['slots'].append(dict(id='INBOUND-02-01', kind='inbound',
                                        occupied=False, pallet='', blocked=False))
         self.c.sync(copy.deepcopy(self.data))
-        receipts = [self.c.inbound(dict(item='load', mass_kg=150)) for _ in range(5)]
-        self.assertEqual([receipt['bay'] for receipt in receipts[:4]],
-                         [f'INBOUND-01-{cell:02d}' for cell in range(1, 5)])
-        self.assertEqual(receipts[4]['bay'], 'INBOUND-02-01')
+        receipts = [self.c.inbound(dict(item='load', mass_kg=150)) for _ in range(3)]
+        self.assertEqual([receipt['bay'] for receipt in receipts[:2]],
+                         [f'INBOUND-01-{cell:02d}' for cell in range(1, 3)])
+        self.assertEqual(receipts[2]['bay'], 'INBOUND-02-01')
 
     def test_inbound_validation_and_false_spawn(self):
         self.floor_data()

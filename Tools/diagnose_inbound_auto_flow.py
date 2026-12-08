@@ -12,6 +12,9 @@ start_yaw = float(sys.argv[1]) if len(sys.argv) > 1 else -90.0
 start_offset = int(sys.argv[2]) if len(sys.argv) > 2 else 800
 max_ticks = int(sys.argv[3]) if len(sys.argv) > 3 else 480
 inbound_zone = int(sys.argv[4]) if len(sys.argv) > 4 else 3
+pickup_only = len(sys.argv) > 5 and sys.argv[5] == 'pickup-only'
+extra_inbound = int(sys.argv[6]) if len(sys.argv) > 6 else 0
+assert 0 <= extra_inbound <= 1, 'Each inbound zone has two pallet positions'
 engine = Path('D:/UE_5.8/Engine/Binaries/Win64/UnrealEditor-Cmd.exe')
 out = root / 'Saved/InboundAutoFlowCheck'
 out.mkdir(parents=True, exist_ok=True)
@@ -44,6 +47,11 @@ elif start_offset == -1:
 elif start_offset == -2:
     prepare_source = prepare_source.replace('unreal.Vector(x,y+800,55)', 'unreal.Vector(-4870,-3660,55)')
     prepare_source = prepare_source.replace('yaw=-90', f'yaw={start_yaw}')
+elif start_offset == -3:
+    # On the middle charging pad, clear of the charger and its guard posts.
+    prepare_source = prepare_source.replace('unreal.Vector(x,y+800,55)',
+                                            'unreal.Vector(c.x+5100,c.y-e.y+1400,55)')
+    prepare_source = prepare_source.replace('yaw=-90', f'yaw={start_yaw}')
 else:
     prepare_source = prepare_source.replace('y+800', f'y+{start_offset}').replace('yaw=-90', f'yaw={start_yaw}')
 prepare.write_text(prepare_source, encoding='utf-8')
@@ -55,15 +63,16 @@ def request(path, data=None):
     with urllib.request.urlopen(req, timeout=5) as response:
         return json.load(response)
 
-server = game = None
+server = game = server_log = None
 try:
     with (out/'prepare.log').open('w') as log:
         subprocess.run([str(engine), str(root/'DigitalTwin.uproject'), '-run=pythonscript',
                         f'-script={prepare}', '-unattended', '-nullrhi', '-nosound'],
                        stdout=log, stderr=subprocess.STDOUT, check=True)
+    server_log = (out/'server.log').open('w')
     server = subprocess.Popen([sys.executable, str(root/'Tools/transport/server.py'), '--port', '8766',
                                '--database', str(out/f'test-{time.time_ns()}.sqlite')],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                              stdout=server_log, stderr=subprocess.STDOUT)
     game = subprocess.Popen([str(engine), str(root/'DigitalTwin.uproject'), '/Game/DigitalTwin/InboundAutoFlowCheck',
                              '-game', '-RenderOffscreen', '-unattended', '-nosound', '-ResX=640', '-ResY=480',
                              f'-abslog={out}/game.log'], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
@@ -78,6 +87,9 @@ try:
     else:
         raise AssertionError('No live Factory snapshot')
     receipt = request('inbound', dict(zone=inbound_zone, item='inbound regression', mass_kg=150))
+    for index in range(extra_inbound):
+        time.sleep(2)
+        request('inbound', dict(zone=inbound_zone, item=f'obstacle regression {index}', mass_kg=150))
     initial = state['snapshot']['battery']
     seen = set()
     for tick in range(max_ticks):
@@ -91,13 +103,14 @@ try:
         if tick % 30 == 0:
             print(json.dumps(dict(status=job['status'], message=job['message'],
                                   navigation=state['snapshot'].get('message')), ensure_ascii=True), flush=True)
-        if job['status'] in {'completed', 'failed', 'cancelled'}:
+        if job['status'] in {'completed', 'failed', 'cancelled'} or (pickup_only and job['status'] == 'moving'):
             break
     battery = state['snapshot']['battery']
     distance = ((battery['world_x_cm']-initial['world_x_cm'])**2 + (battery['world_y_cm']-initial['world_y_cm'])**2)**.5
     print(json.dumps(dict(job=job, moved_cm=distance, stages=sorted(seen)), ensure_ascii=True), flush=True)
-    assert job['status'] == 'completed', job
-    assert next(s for s in state['slots'] if s['id']==job['destination'])['pallet']==receipt['pallet']
+    assert job['status'] in ({'moving', 'completed'} if pickup_only else {'completed'}), job
+    if not pickup_only:
+        assert next(s for s in state['slots'] if s['id']==job['destination'])['pallet']==receipt['pallet']
 finally:
     for process in (game, server):
         if process and process.poll() is None:
@@ -108,3 +121,5 @@ finally:
                 process.kill(); process.wait()
     if asset.exists():
         asset.unlink()
+    if server_log:
+        server_log.close()

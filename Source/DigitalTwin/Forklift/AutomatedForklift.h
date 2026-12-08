@@ -302,7 +302,7 @@ public:
 	/** A manual exposure is used for a deterministic machine sensor.  It can be
 	 * disabled temporarily to compare with the scene's automatic exposure. */
 	UPROPERTY(EditAnywhere, Category="Pallet sensor|RGB") bool bPalletSensorUseManualExposure = true;
-	UPROPERTY(EditAnywhere, Category="Pallet sensor|RGB", meta=(EditCondition="bPalletSensorUseManualExposure")) float PalletSensorExposureBias = 0.f;
+	UPROPERTY(EditAnywhere, Category="Pallet sensor|RGB", meta=(EditCondition="bPalletSensorUseManualExposure")) float PalletSensorExposureBias = 1.f;
 	/** Bounded histogram adaptation is an opt-in comparison mode (key 4).  The
 	 * project uses extended luminance range, so these values are EV100 bounds. */
 	UPROPERTY(EditAnywhere, Category="Pallet sensor|RGB") float PalletSensorAutoExposureMinEV100 = -2.f;
@@ -611,6 +611,14 @@ private:
 	TWeakObjectPtr<AActor> NavigationPickupTarget;
 	TWeakObjectPtr<AActor> MonitorPickupTarget;
 	bool bNavigationPickupTask = false;
+	bool bNavigationPickupPrestage = false;
+	bool bNavigationPickupTurnStage = false;
+	FVector2D NavigationPickupPrestageGoal = FVector2D::ZeroVector;
+	FVector2D NavigationPickupFinalGoal = FVector2D::ZeroVector;
+	bool bRackApproachPrestage = false;
+	bool bRackApproachCenterlineStage = false;
+	bool bRackAlignmentBacking = false;
+	FVector2D RackApproachFinalGoal = FVector2D::ZeroVector;
 	bool bNavigationPickupLowering = false;
 	float NavigationPickupLiftCommand = 0.f, NavigationPickupLowerProgressLift = 0.f, NavigationPickupLowerProgressTime = 0.f;
 	FVector NavigationPickupTargetStart = FVector::ZeroVector;
@@ -775,7 +783,7 @@ private:
 	float TrackingRecoveryAccumulatedSeconds = 0.f;
 	int32 TrackingRecoveryStableFrames = 0;
 	int32 TrackingRecoveryLastAnalysisFrame = -1;
-	uint8 TrackingRecoveryRecentObservations = 0;
+	uint16 TrackingRecoveryRecentObservations = 0;
 	bool bResumeAlignmentAfterTracking = false;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Tracking") float TrackingRecoveryTimeoutSeconds = 4.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision|Tracking") float TrackingRecoveryTotalTimeoutSeconds = 30.f;
@@ -928,7 +936,7 @@ private:
 	void SpawnPallet();
 	void InteractWithPallet();
 	bool SweepForkliftPart(UBoxComponent* Component, const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit, const AActor* ExtraIgnoredActor = nullptr);
-	bool SweepForkliftBody(const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit);
+	bool SweepForkliftBody(const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit, bool bRecordCollision = true);
 	bool SweepForkPartAgainstFixedObstacle(UBoxComponent* Component, const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit);
 	bool IsForkAxisMotionBlockedByFixedObstacle(const FVector& WorldDelta, const TCHAR* Operation);
 	bool WouldForkRotationHitFixedObstacle(float DeltaYawDegrees) const;

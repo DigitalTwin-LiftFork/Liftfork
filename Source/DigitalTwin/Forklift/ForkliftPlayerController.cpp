@@ -154,25 +154,6 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 		SelectionMapPointerStart = SelectionMapPointerPrevious = MousePosition;
 		return;
 	}
-	if (bHasMouse && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f && MouseX >= 530.f && MouseX <= 750.f)
-	{
-		ToggleSelectionMap();
-		return;
-	}
-	if (bHasMouse && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f && MouseX >= 760.f && MouseX <= 980.f)
-	{
-		if (AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn())) Forklift->ToggleFleetOperation();
-		return;
-	}
-	if (bHasMouse && AAutomatedForklift::NavigationButtonRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
-	{
-		if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn()))
-		{
-			if (ActiveWoodPallet) CancelWoodPalletPlacement();
-			Forklift->ToggleNavigation();
-		}
-		return;
-	}
 	if (bHasMouse && AAutomatedForklift::SlamMapRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
 	{
 		if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn()))
@@ -182,7 +163,7 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 		}
 		return;
 	}
-	const bool bInsideAutoButton = bHasMouse && MouseX >= 24.f && MouseX <= 264.f && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f;
+	const bool bInsideAutoButton = false;
 	const bool bInsideWoodButton = bHasMouse && MouseX >= 274.f && MouseX <= 514.f && MouseY >= ViewY - 72.f && MouseY <= ViewY - 24.f;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_UI] controller=%s viewport=%dx%d mouse=(%.0f,%.0f) valid=%d auto=%d wood=%d pawn=%s"), *GetName(), ViewX, ViewY, MouseX, MouseY, bHasMouse, bInsideAutoButton, bInsideWoodButton, *GetNameSafe(GetPawn()));
 	if (bInsideAutoButton) { if (AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(GetPawn())) Forklift->NotifyAutoPickupButtonClick(true, FVector2D(MouseX, MouseY)); return; }

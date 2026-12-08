@@ -59,12 +59,13 @@ private:
         TWeakObjectPtr<AActor> Target;
         float StageStarted = 0.f;
 		float MissingSupportSince = -1.f;
-        bool bStartedPickup = false, bStartedDrop = false, bTerminal = false;
+        bool bStartedPickup = false, bStartedDrop = false, bTerminal = false, bPaused = false;
     };
     TMap<FString, FAutoTransportJob> AutoJobs;
     void UpdateAutoJobs();
     void ApplyAutoJobs(const TSharedPtr<FJsonObject>& Response);
     FString LastFleetCountCommand, FleetCountAck, FleetCountMessage;
+    FString LastControlCommand, ControlAck;
 	void UpdateChargingStations();
 	int32 ChargingBay = 1;
 	bool bChargingBayAvailable = true;

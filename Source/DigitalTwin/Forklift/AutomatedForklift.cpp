@@ -291,6 +291,10 @@ void AAutomatedForklift::BeginPlay()
 	Super::BeginPlay();
 
 	bAutoApproachStraightDiagnostic = false; // diagnostics never persist into normal auto pickup
+	// Existing Factory actors may have serialized the old zero-EV camera value.
+	// Lift that legacy default so the RGB preview remains visible in the aisle.
+	if (bPalletSensorUseManualExposure && FMath::IsNearlyZero(PalletSensorExposureBias))
+		PalletSensorExposureBias = 1.f;
 
 	// Keep the paired constructor-owned render targets.  develop2 recreated only
 	// the RGB target here, leaving depth on its original target; that split their
@@ -771,8 +775,13 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 			}
 			if (!BlockingTraffic)
 			{
-				const float StaticLookAheadCm = FMath::Max(SafetyStaticClearanceCm,
-					FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStaticClearanceCm);
+				// Rack insertion is deliberately a slow, swept motion toward the
+				// selected shelf. A normal driving lookahead sees its beam and
+				// repeatedly stops the truck before the load can be set down.
+				// The actual body, forks and carried load still sweep each step.
+				const float StaticLookAheadCm = RackDropPhase == ERackDropPhase::Insert
+					? 5.f : FMath::Max(SafetyStaticClearanceCm,
+						FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStaticClearanceCm);
 				for (const UBoxComponent* Part : SafetyParts)
 				{
 					if (!Part) continue;
@@ -1242,14 +1251,17 @@ bool AAutomatedForklift::SweepForkliftPart(UBoxComponent* Component, const FVect
 	return bBlocked;
 }
 
-bool AAutomatedForklift::SweepForkliftBody(const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit)
+bool AAutomatedForklift::SweepForkliftBody(const FVector& WorldDelta, const TCHAR* Operation, FHitResult& OutHit, bool bRecordCollision)
 {
 	if (!BodyCollision || WorldDelta.IsNearlyZero() || !GetWorld()) return false;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ForkliftBodySweep), false, this);
+	if (CarriedPallet) Params.AddIgnoredActor(CarriedPallet.Get());
+	for (const auto& Supported : SupportedLoadActors)
+		if (Supported.IsValid()) Params.AddIgnoredActor(Supported.Get());
 	if (!GetWorld()->SweepSingleByChannel(OutHit, BodyCollision->GetComponentLocation(), BodyCollision->GetComponentLocation() + WorldDelta,
 		BodyCollision->GetComponentQuat(), ECC_Pawn, FCollisionShape::MakeBox(BodyCollision->GetScaledBoxExtent()), Params) || !OutHit.bBlockingHit) return false;
 	const bool bBlocked = !OutHit.bStartPenetrating || IsMovementDeeperIntoInitialOverlap(OutHit, WorldDelta);
-	RecordCollision(Operation, BodyCollision, OutHit, WorldDelta, bBlocked);
+	if (bRecordCollision) RecordCollision(Operation, BodyCollision, OutHit, WorldDelta, bBlocked);
 	return bBlocked;
 }
 
@@ -3062,6 +3074,22 @@ void AAutomatedForklift::ProcessOpeningVision()
 	LastVisionCandidateCount = FineCandidates.Num();
 	const double FineStartSeconds = FPlatformTime::Seconds();
 	float Best=0.f;int32 TotalOpeningComponents=0, UsableOpeningComponents=0, TestedOpeningPairs=0;FVector2D BestLC=FVector2D::ZeroVector,BestRC=FVector2D::ZeroVector,BestLE=FVector2D::ZeroVector,BestRE=FVector2D::ZeroVector;TArray<uint8> BestRegion,BestBody,BestOpen;FIntRect BestBounds;
+	// Use the selected actor only to reject RGB pairs at an impossible depth.
+	// The final fork control geometry still comes from the measured RGB-D pair.
+	float SelectedPalletCameraDepthCm = -1.f;
+	if (AutoPickupSelectedPallet.IsValid() && PalletSensorCapture)
+	{
+		FVector TargetCenter, TargetExtent;
+		AutoPickupSelectedPallet->GetActorBounds(true, TargetCenter, TargetExtent);
+		SelectedPalletCameraDepthCm = PalletSensorCapture->GetComponentTransform().InverseTransformPosition(TargetCenter).X;
+	}
+	const auto PairMatchesSelectedPalletDepth = [this, W, SelectedPalletCameraDepthCm](const FVector2D& Left, const FVector2D& Right)
+	{
+		if (SelectedPalletCameraDepthCm <= 0.f) return true;
+		const float FocalPx = W / (2.f * FMath::Tan(FMath::DegreesToRadians(PalletSensorFieldOfViewDeg * .5f)));
+		const float PairDepthCm = VisionKnownOpeningCenterSpacingCm * FocalPx / FMath::Max(1.f, Right.X - Left.X);
+		return FMath::Abs(PairDepthCm - SelectedPalletCameraDepthCm) <= FMath::Max(200.f, SelectedPalletCameraDepthCm * .6f);
+	};
 	for(const FRegion&R:FineCandidates){if(R.Count<2)continue;FIntRect B(R.B.Min.X*W/CW,R.B.Min.Y*H/CH,R.B.Max.X*W/CW,R.B.Max.Y*H/CH);B.Min.X=FMath::Max(0,B.Min.X-VisionFineSearchPaddingPx);B.Min.Y=FMath::Max(0,B.Min.Y-VisionFineSearchPaddingPx);B.Max.X=FMath::Min(W,B.Max.X+VisionFineSearchPaddingPx);B.Max.Y=FMath::Min(H,B.Max.Y+VisionFineSearchPaddingPx);const int32 LX=B.Min.X/Step,RX=FMath::Min(SW,B.Max.X/Step),TY=B.Min.Y/Step,BY=FMath::Min(SH,B.Max.Y/Step);TArray<uint8> Reg;Reg.SetNumZeroed(SW*SH);for(int32 Y=TY;Y<BY;++Y)for(int32 X=LX;X<RX;++X){const FColor&C=Pixels[(Y*Step)*W+X*Step];if(Similar(Feature(C),Bright(C),R.C,R.L,VisionFineColorDistance,VisionFineBrightnessDistance))Reg[Y*SW+X]=1;}VisionRgbBodyMask=Reg;VisionHsvBodyMask=Reg;VisionMaskWidth=SW;VisionMaskHeight=SH;
 		// RGB proposes the body.  Depth then removes only pixels that are clearly
 		// behind/in front of that surface, preventing similarly coloured floor or
@@ -3158,7 +3186,7 @@ void AAutomatedForklift::ProcessOpeningVision()
 			else FrontComponents.Add(Candidate);
 		}
 		Cs=MoveTemp(FrontComponents);
-		for(int32 A=0;A<Cs.Num();++A)for(int32 D=A+1;D<Cs.Num();++D){++TestedOpeningPairs;FC L=Cs[A],RR=Cs[D];if(L.C.X>RR.C.X)Swap(L,RR);const float Sep=RR.C.X-L.C.X,Width=L.E.X+RR.E.X,HD=FMath::Abs(L.C.Y-RR.C.Y),SD=FMath::Abs(L.E.X-RR.E.X)/FMath::Max(1.f,FMath::Max(L.E.X,RR.E.X)),Ratio=Sep/FMath::Max(1.f,Width),Expected=VisionKnownOpeningCenterSpacingCm/FMath::Max(1.f,VisionKnownOpeningWidthCm),MaxHD=FMath::Max(12.f,(L.E.Y+RR.E.Y)*.75f);const bool Good=SD<=.55f&&HD<=MaxHD&&Ratio>=.35f&&Ratio<=4.5f;const float Score=FMath::Clamp(((1.f-SD)+(1.f-HD/MaxHD)+(1.f-FMath::Abs(Ratio-Expected)/Expected)+FMath::Min(1.f,(L.Contact+RR.Contact)/12.f))*.25f,0.f,1.f);VisionPairDiagnostics.Add(FString::Printf(TEXT("region %d pair: contact %d/%d widthDiff %.2f level %.1f/%.1f ratio %.2f score %.2f%s"),R.Label,L.Contact,RR.Contact,SD,HD,MaxHD,Ratio,Score,Good?TEXT(""):TEXT(" rejected")));if(Good&&Score>=MinimumOpeningConfidence&&Score>Best){Best=Score;BestLC=L.C;BestRC=RR.C;BestLE=L.E;BestRE=RR.E;BestRegion=Reg;BestBody=Reg;BestOpen=Open;BestBounds=FIntRect(LX,TY,RX,BY);}}
+		for(int32 A=0;A<Cs.Num();++A)for(int32 D=A+1;D<Cs.Num();++D){++TestedOpeningPairs;FC L=Cs[A],RR=Cs[D];if(L.C.X>RR.C.X)Swap(L,RR);const float Sep=RR.C.X-L.C.X,Width=L.E.X+RR.E.X,HD=FMath::Abs(L.C.Y-RR.C.Y),SD=FMath::Abs(L.E.X-RR.E.X)/FMath::Max(1.f,FMath::Max(L.E.X,RR.E.X)),Ratio=Sep/FMath::Max(1.f,Width),Expected=VisionKnownOpeningCenterSpacingCm/FMath::Max(1.f,VisionKnownOpeningWidthCm),MaxHD=FMath::Max(12.f,(L.E.Y+RR.E.Y)*.75f);const bool Good=SD<=.55f&&HD<=MaxHD&&Ratio>=.35f&&Ratio<=4.5f;const float Score=FMath::Clamp(((1.f-SD)+(1.f-HD/MaxHD)+(1.f-FMath::Abs(Ratio-Expected)/Expected)+FMath::Min(1.f,(L.Contact+RR.Contact)/12.f))*.25f,0.f,1.f);VisionPairDiagnostics.Add(FString::Printf(TEXT("region %d pair: contact %d/%d widthDiff %.2f level %.1f/%.1f ratio %.2f score %.2f%s"),R.Label,L.Contact,RR.Contact,SD,HD,MaxHD,Ratio,Score,Good?TEXT(""):TEXT(" rejected")));if(Good&&PairMatchesSelectedPalletDepth(L.C,RR.C)&&Score>=MinimumOpeningConfidence&&Score>Best){Best=Score;BestLC=L.C;BestRC=RR.C;BestLE=L.E;BestRE=RR.E;BestRegion=Reg;BestBody=Reg;BestOpen=Open;BestBounds=FIntRect(LX,TY,RX,BY);}}
 	}
 	if(Best<MinimumOpeningConfidence)
 	{
@@ -3543,14 +3571,14 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			if (TrackingRecoveryLastAnalysisFrame != LastVisionFrameNumber)
 			{
 				TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
-				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0x1f;
+				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0xffff;
 				TrackingRecoveryStableFrames = 0;
-				for (int32 Bit = 0; Bit < 5; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
-				UE_LOG(LogTemp, Log, TEXT("[R16HD_RECOVERY] candidate attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f valid=%d/5 fresh=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TrackingRecoveryStableFrames, bFresh);
+				for (int32 Bit = 0; Bit < 16; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
+				UE_LOG(LogTemp, Log, TEXT("[R16HD_RECOVERY] candidate attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f valid=%d/16 fresh=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TrackingRecoveryStableFrames, bFresh);
 			}
 			if (!bFresh || TrackingRecoveryStableFrames < 3)
 			{
-				AutoPickupStatus = FString::Printf(TEXT("관측 복구 %.1f/%.1fs (누적 %.1f/%.1fs), 최근 5프레임 동일 목표 %d/3; %s"), RecoveryAge, TrackingRecoveryTimeoutSeconds, TotalRecoveryAge, TrackingRecoveryTotalTimeoutSeconds, TrackingRecoveryStableFrames, bFresh ? TEXT("확인 중") : *LastVisionFailureReason);
+				AutoPickupStatus = FString::Printf(TEXT("관측 복구 %.1f/%.1fs (누적 %.1f/%.1fs), 최근 16프레임 동일 목표 %d/3; %s"), RecoveryAge, TrackingRecoveryTimeoutSeconds, TotalRecoveryAge, TrackingRecoveryTotalTimeoutSeconds, TrackingRecoveryStableFrames, bFresh ? TEXT("확인 중") : *LastVisionFailureReason);
 				return;
 			}
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] reacquired attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f stable=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TrackingRecoveryStableFrames);
@@ -3586,15 +3614,15 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			if (TrackingRecoveryLastAnalysisFrame != LastVisionFrameNumber)
 			{
 				TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
-				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0x1f;
+				TrackingRecoveryRecentObservations = ((TrackingRecoveryRecentObservations << 1) | (bFresh ? 1 : 0)) & 0xffff;
 				TrackingRecoveryStableFrames = 0;
-				for (int32 Bit=0; Bit<5; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
+				for (int32 Bit=0; Bit<16; ++Bit) TrackingRecoveryStableFrames += (TrackingRecoveryRecentObservations >> Bit) & 1;
 			}
 			const float MinimumRecoveryTravel = (bDetectionBackoutReacquiringLockedTarget || InitialOpeningSearchBackouts > 0) ? FMath::Min(10.f, DetectionBackoutTargetCm) : 0.f;
 			if ((bFresh && TrackingRecoveryStableFrames >= 3 && Travel >= MinimumRecoveryTravel) || Travel >= DetectionBackoutTargetCm)
 			{
 				bDetectionBackoutActive = false; AutoPickupStateElapsed = 0.f;
-				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] stop attempt=%d travel=%.1f fresh=%d stable=%d/5"), AutoPickupAttemptId, Travel, bFresh, TrackingRecoveryStableFrames);
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] stop attempt=%d travel=%.1f fresh=%d stable=%d/16"), AutoPickupAttemptId, Travel, bFresh, TrackingRecoveryStableFrames);
 			}
 			else
 			{
@@ -3945,7 +3973,16 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		const float CrossTrackError = FVector::DotProduct(GetActorLocation() - AutoInsertionStartLocation, InsertionRight);
 		const bool bCrossTrackSafe = FMath::Abs(CrossTrackError) <= 2.f;
 		const bool bForkAxesHeld = FMath::Abs(LiftCm - AutoInsertionStartLiftCm) <= .1f && FMath::Abs(SideShiftCm - AutoInsertionStartSideShiftCm) <= .1f && FMath::Abs(ReachCm - AutoInsertionStartReachCm) <= .1f;
-		const bool bTargetStationary = AutoPickupSelectedPallet.IsValid() && FVector::Dist(AutoPickupSelectedPallet->GetActorLocation(), AutoInsertionTargetStartLocation) <= 3.f;
+		// Fork contact can nudge a dynamic pallet along the insertion axis.
+		// Keep the lateral and vertical limits tight so a pallet displaced by
+		// another vehicle or a misaligned fork still stops the operation.
+		const FVector TargetMovement = AutoPickupSelectedPallet.IsValid()
+			? AutoPickupSelectedPallet->GetActorLocation() - AutoInsertionTargetStartLocation : FVector::ZeroVector;
+		const float TargetLongitudinalMovement = FVector::DotProduct(TargetMovement, AutoInsertionStartForward);
+		const float TargetLateralMovement = FVector::DotProduct(TargetMovement, InsertionRight);
+		const bool bTargetStationary = AutoPickupSelectedPallet.IsValid() &&
+			TargetLongitudinalMovement >= -5.f && TargetLongitudinalMovement <= 15.f &&
+			FMath::Abs(TargetLateralMovement) <= 5.f && FMath::Abs(TargetMovement.Z) <= 5.f;
 		const bool bRecentBlock = bImpactSafetyStopActive || (LastCollisionHit.bBlockingHit && InsertionNow <= LastCollisionHitExpireTime);
 		// Verify that a visible fork mesh actually intersects an observation ray.
 		// Its world-space bounds are conservative, so this is an occlusion
@@ -3976,11 +4013,12 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		if (!bHeadingSafe || !bCrossTrackSafe || !bForkAxesHeld || !bTargetStationary || bRecentBlock ||
 			AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds || ProgressAge > 3.f || ChassisTravel > AutoMaximumForwardTravelCm)
 		{
-			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d travel=%.2f goal=%.2f remaining=%.2f elapsed=%.2f timeout=%.2f progressAge=%.2f headingDeg=%.2f lateral=%.2f targetMove=%.2f collision=%d fresh=%d forkOcclusion=%d blind=%.2f/%.2f"),
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d travel=%.2f goal=%.2f remaining=%.2f elapsed=%.2f timeout=%.2f progressAge=%.2f headingDeg=%.2f lateral=%.2f targetMove=%.2f axis=(%.2f,%.2f,%.2f) collision=%d fresh=%d forkOcclusion=%d blind=%.2f/%.2f"),
 				AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm,
 				FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel), AutoPickupStateElapsed, AutoInsertionPlanTimeoutSeconds, ProgressAge,
 				FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(HeadingCos, -1.f, 1.f))), CrossTrackError,
-				AutoPickupSelectedPallet.IsValid() ? FVector::Dist(AutoPickupSelectedPallet->GetActorLocation(), AutoInsertionTargetStartLocation) : -1.f,
+				AutoPickupSelectedPallet.IsValid() ? TargetMovement.Size() : -1.f,
+				TargetLongitudinalMovement, TargetLateralMovement, TargetMovement.Z,
 				bRecentBlock, bFresh, bForkBlocksObservation, BlindTravel, BlindAge);
 			const TCHAR* Reason = !bHeadingSafe ? TEXT("삽입 중 방향 이탈") : !bCrossTrackSafe ? TEXT("삽입 중 좌우 경로 이탈") : !bForkAxesHeld ? TEXT("삽입 중 포크 축 위치 변경") :
 				!bTargetStationary ? TEXT("삽입 중 대상 이동 또는 대상 없음") : bRecentBlock ? TEXT("삽입 중 충돌 감지") :
@@ -4601,7 +4639,8 @@ void AAutomatedForklift::Tick(float Dt)
 	const float PreviousYawRateDegPerSec = CurrentYawRateDegPerSec;
 	float TargetYawRateDegPerSec = FMath::RadiansToDegrees(CurrentForwardSpeedCmPerSec / WheelbaseCm * FMath::Tan(ActualSteerAngleRad));
 	TargetYawRateDegPerSec = FMath::Clamp(TargetYawRateDegPerSec, -Motion.SteeringRateDegPerSec, Motion.SteeringRateDegPerSec);
-	CurrentYawRateDegPerSec = FMath::FInterpConstantTo(CurrentYawRateDegPerSec, TargetYawRateDegPerSec, Dt, SteeringAccelerationDegPerSec2);
+	const float YawAccelerationLimit = SupportedLoadActors.IsEmpty() ? SteeringAccelerationDegPerSec2 : SteeringAccelerationDegPerSec2 * .35f;
+	CurrentYawRateDegPerSec = FMath::FInterpConstantTo(CurrentYawRateDegPerSec, TargetYawRateDegPerSec, Dt, YawAccelerationLimit);
 	if (FMath::Abs(CurrentForwardSpeedCmPerSec) < .5f) CurrentYawRateDegPerSec = 0.f;
 	const float YawDelta = CurrentYawRateDegPerSec * Dt;
 	LastAutoYawDeltaDeg = bAutoMotion ? YawDelta : 0.f;

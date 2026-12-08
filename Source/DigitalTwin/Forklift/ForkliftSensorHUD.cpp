@@ -71,22 +71,14 @@ void AForkliftSensorHUD::DrawHUD()
 	const bool bRunning = Forklift->GetAutoPickupState() == EAutoPickupState::Detecting || Forklift->GetAutoPickupState() == EAutoPickupState::Approaching || Forklift->GetAutoPickupState() == EAutoPickupState::Aligning || Forklift->GetAutoPickupState() == EAutoPickupState::Inserting || Forklift->GetAutoPickupState() == EAutoPickupState::Lifting;
 
 	const float ButtonY = Canvas->SizeY - 72.f;
-	DrawRect(FLinearColor(.07f, .29f, .48f, .94f), 530.f, ButtonY, 220.f, 48.f);
-	DrawText(TEXT("대상 지도 (Tab)"), FLinearColor::White, 543.f, ButtonY + 12.f, nullptr, .9f);
-	DrawRect(FLinearColor(.31f, .31f, .12f, .94f), 760.f, ButtonY, 220.f, 48.f);
-	DrawText(TEXT("편대 배치 (Y)"), FLinearColor::White, 773.f, ButtonY + 12.f, nullptr, .9f);
 	DrawText(FString::Printf(TEXT("편대 %d/3 | %s | 안전 시험 T: 이동 장애물  X: 비상 정지"),
 		Forklift->GetDeployedFleetSize(), *Forklift->GetFleetOperationStatus()),
 		FLinearColor::Yellow, 530.f, ButtonY - 22.f, nullptr, .65f);
 	const FBox2D NavButton=AAutomatedForklift::NavigationButtonRect(Canvas->SizeY);
 	const bool NavActive = Forklift->IsNavigationActive() || Forklift->HasPendingWorkStation();
-	DrawRect(NavActive ? FLinearColor(.65f,.12f,.08f,.95f) : FLinearColor(.05f,.3f,.55f,.95f),NavButton.Min.X,NavButton.Min.Y,NavButton.GetSize().X,NavButton.GetSize().Y);
-
-	DrawText(NavActive ? TEXT("이동 정지 / 대기 취소") : TEXT("자동 탐색 시작 (순찰)"), FLinearColor::White,NavButton.Min.X+16.f,NavButton.Min.Y+12.f,nullptr,1.f);
+	// Controls are on the transport monitor; keep only concise status in the scene.
 	DrawText(TEXT("지도 클릭: 선택한 위치로 바로 출발 / L: 라이다 / M: 지도"),FLinearColor::White,24.f,NavButton.Min.Y-20.f,nullptr,.72f);
 
-	DrawRect(bRunning ? FLinearColor(.65f, .18f, .12f, .92f) : FLinearColor(.08f, .32f, .12f, .92f), 24.f, ButtonY, 240.f, 48.f);
-	DrawText(bRunning ? TEXT("작업 중지") : TEXT("파레트 자동 집기"), FLinearColor::White, 40.f, ButtonY + 13.f, nullptr, 1.f);
 	DrawText(FString::Printf(TEXT("Auto: %s - %s"), *AAutomatedForklift::AutoPickupStateToString(Forklift->GetAutoPickupState()), *Forklift->GetAutoPickupStatus()), FLinearColor::White, 24.f, ButtonY - 24.f, nullptr, .78f);
 	if (const AForkliftPlayerController* Controller = Cast<AForkliftPlayerController>(PlayerOwner)) DrawText(Controller->GetWoodPalletPlacementStatus(), FLinearColor::Yellow, 274.f, ButtonY - 24.f, nullptr, .75f);
 	// This panel is independent of V preview and K collision debug. It is drawn
@@ -107,7 +99,9 @@ void AForkliftSensorHUD::DrawHUD()
 	{
 		const float MX = 20.f, MY = 100.f, Size = FMath::Min(300.f, Canvas->SizeY * .40f);
 		const float Scale = Size / 3000.f;
-		const FVector2D Pose = Forklift->GetNavigationMapPose();
+		// Occupancy cells are in the SLAM sensor frame. Factory odometry is a
+		// separate route frame and can drift away from the drawn cells.
+		const FVector2D Pose = Slam->GetPredictedPosition(Forklift->GetWorld()->GetTimeSeconds());
 		DrawRect(FLinearColor(.025f, .035f, .05f, .94f), MX, MY, Size, Size);
 		for (const auto& Cell : Slam->GetCells())
 		{
@@ -144,7 +138,7 @@ void AForkliftSensorHUD::DrawHUD()
 		}
 		const float CX = MX + Size * .5f, CY = MY + Size * .5f;
 		DrawRect(FLinearColor::Yellow, CX - 3.f, CY - 3.f, 6.f, 6.f);
-		DrawLine(CX, CY, CX + FMath::Sin(Forklift->GetNavigationMapHeading()) * 18.f, CY - FMath::Cos(Forklift->GetNavigationMapHeading()) * 18.f, FLinearColor::Yellow, 2.f);
+		DrawLine(CX, CY, CX + FMath::Sin(Slam->GetPredictedYaw()) * 18.f, CY - FMath::Cos(Slam->GetPredictedYaw()) * 18.f, FLinearColor::Yellow, 2.f);
 		DrawText(TEXT("LiDAR / SLAM | 클릭해 탐색된 목표 선택"), FLinearColor::White, MX, MY - 20.f, nullptr, .8f);
 		DrawText(Slam->GetStatus(), FLinearColor::Yellow, MX, MY + Size + 4.f, nullptr, .75f);
 		DrawText(FString::Printf(TEXT("x %.2f m  y %.2f m | match %.0f%%"), Pose.X / 100., Pose.Y / 100., Slam->GetConfidence() * 100.f), FLinearColor::White, MX, MY + Size + 22.f, nullptr, .75f);

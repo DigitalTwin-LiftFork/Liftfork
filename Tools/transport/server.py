@@ -34,9 +34,14 @@ class Coordinator:
         columns = {row[1] for row in self.db.execute('PRAGMA table_info(jobs)')}
         for name, declaration in [('mode', "TEXT NOT NULL DEFAULT 'manual'"),
                                   ('source', "TEXT NOT NULL DEFAULT ''"),
-                                  ('vehicle_id', 'INTEGER NOT NULL DEFAULT 1')]:
+                                  ('vehicle_id', 'INTEGER NOT NULL DEFAULT 1'),
+                                  ('pause_requested', 'INTEGER NOT NULL DEFAULT 0'),
+                                  ('transport_started', 'REAL'),
+                                  ('priority', 'INTEGER NOT NULL DEFAULT 1')]:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
+        if 'priority' not in {row[1] for row in self.db.execute('PRAGMA table_info(receipts)')}:
+            self.db.execute('ALTER TABLE receipts ADD COLUMN priority INTEGER NOT NULL DEFAULT 1')
         # A restarted server never silently re-dispatches a previously assigned job.
         self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
                         "WHERE status IN ('assigned','picking','moving','unloading','withdrawing')", (time.time(),))
@@ -47,6 +52,7 @@ class Coordinator:
         self.charging_command = None
         self.battery_test_command = None
         self.fleet_count_command = None
+        self.control_command = None
         self.lock = RLock()
 
     def rows(self):
@@ -55,6 +61,26 @@ class Coordinator:
     def online(self):
         return bool(self.snapshot) and time.time() - self.seen < 5
 
+    @staticmethod
+    def priority(data):
+        value = data.get('priority', 1)
+        if isinstance(value, bool) or not isinstance(value, int) or value not in (0, 1, 2):
+            raise ValueError('우선도는 낮음·보통·높음 중에서 선택하세요')
+        return value
+
+    @staticmethod
+    def traffic_zones(source, destination):
+        def zone(slot):
+            if slot.startswith('INBOUND-'):
+                try:
+                    return 'ABCDEF'[int(slot.split('-')[1]) - 1]
+                except (ValueError, IndexError):
+                    return slot
+            if slot.startswith('OUTBOUND-'):
+                return 'OUTBOUND'
+            return slot.split('-')[0]
+        return {zone(source), zone(destination)}
+
     def state(self):
         with self.lock:
             jobs = self.rows()
@@ -62,7 +88,7 @@ class Coordinator:
             for slot in slots:
                 job = next((j for j in jobs if j["destination"] == slot["id"] and j["status"] not in TERMINAL), None)
                 slot["reserved_by"] = job["id"] if job else None
-            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "fleet_count_pending": self.fleet_count_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts WHERE archived=0 ORDER BY created DESC")]}
+            return {"api_version": 2, "online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "fleet_count_pending": self.fleet_count_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts WHERE archived=0 ORDER BY created DESC")]}
 
     def create(self, data):
         with self.lock:
@@ -133,6 +159,7 @@ class Coordinator:
         with self.lock:
             if not self.online():
                 raise ValueError("Factory 플레이 연결을 먼저 확인하세요")
+            priority = self.priority(data)
             item = str(data.get("item", "")).strip()
             mass = data.get("mass_kg")
             if not item or len(item) > 80:
@@ -143,28 +170,35 @@ class Coordinator:
             if zone is not None and (isinstance(zone, bool) or not isinstance(zone, int) or zone not in range(1, 7)):
                 raise ValueError('입고 구역은 1~6번 중에서 선택하세요')
             pending = {row['bay'] for row in self.db.execute("SELECT bay FROM receipts WHERE status='pending'")}
-            bay = next((slot for slot in self.snapshot.get('slots', []) if slot.get('kind') == 'inbound'
-                        and (zone is None or slot['id'].startswith(f'INBOUND-{zone:02d}-'))
-                        and not slot.get('occupied') and not slot.get('blocked') and slot['id'] not in pending), None)
+            available = (slot for slot in self.snapshot.get('slots', []) if slot.get('kind') == 'inbound'
+                         and int(slot['id'].split('-')[2]) <= 2
+                         and (zone is None or slot['id'].startswith(f'INBOUND-{zone:02d}-'))
+                         and not slot.get('occupied') and not slot.get('blocked') and slot['id'] not in pending)
+            bay = next(available, None)
             if not bay:
                 raise ValueError("입고장에 빈 자리가 없습니다. 기존 팔레트나 지게차를 이동하세요")
             key = uuid.uuid4().hex
             pallet = 'IN-' + key[:10].upper()
-            self.db.execute("INSERT INTO receipts(id,pallet,item,mass,bay,session,status,created) VALUES(?,?,?,?,?,?,'pending',?)",
-                            (key, pallet, item, mass, bay['id'], self.session, time.time()))
+            self.db.execute("INSERT INTO receipts(id,pallet,item,mass,bay,session,status,created,priority) VALUES(?,?,?,?,?,?,'pending',?,?)",
+                            (key, pallet, item, mass, bay['id'], self.session, time.time(), priority))
             self.db.commit()
             return {'id': key, 'pallet': pallet, 'bay': bay['id']}
 
     def outbound(self, data):
-        """Resolve a durable pallet ID against live storage and reserve a free exit."""
+        """Resolve a receipt ID against live storage and reserve a free exit."""
         with self.lock:
             if not self.online():
                 raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
-            pallet = str(data.get('pallet', '')).strip().upper()
+            priority = self.priority(data)
+            receipt_id = str(data.get('receipt_id', '')).strip()
+            receipt = self.db.execute('SELECT * FROM receipts WHERE id=?', (receipt_id,)).fetchone()
+            if receipt is None or receipt['status'] != 'spawned':
+                raise ValueError('보관 중인 입고 ID를 선택하세요')
+            pallet = receipt['pallet']
             source = next((s for s in self.snapshot.get('slots', [])
                            if not s.get('kind') and s.get('occupied') and s.get('pallet') == pallet), None)
             if source is None:
-                raise ValueError('현재 보관 선반에 있는 팔레트 ID를 입력하세요')
+                raise ValueError('선택한 입고 ID의 화물이 현재 보관 선반에 없습니다')
             jobs = self.rows()
             if any(j['pallet'] == pallet and j['status'] not in TERMINAL for j in jobs):
                 raise ValueError('해당 팔레트에 진행 중인 작업이 있습니다')
@@ -174,14 +208,14 @@ class Coordinator:
                                 and not s.get('blocked') and s['id'] not in reserved), None)
             if destination is None:
                 raise ValueError('출고장에 빈 자리가 없습니다. 출고 팔레트를 먼저 이동하세요')
-            if not any(v.get('id') == 1 for v in self.snapshot.get('simulation', {}).get('fleet', [])):
-                raise ValueError('운반 차량 F-01의 연결을 확인하세요')
+            if not self.snapshot.get('simulation', {}).get('fleet'):
+                raise ValueError('운반 차량 연결을 확인하세요')
             key, now = uuid.uuid4().hex[:12], time.time()
-            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) "
-                            "VALUES(?,?,?,'queued',?,?,'auto',?,1)",
-                            (key, pallet, destination, now, now, source['id']))
+            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id,priority) "
+                            "VALUES(?,?,?,'queued',?,?,'auto',?,0,?)",
+                            (key, pallet, destination, now, now, source['id'], priority))
             self.db.commit()
-            return {'id': key, 'pallet': pallet, 'destination': destination}
+            return {'id': key, 'receipt_id': receipt_id, 'pallet': pallet, 'destination': destination}
 
     def queue_inbound_storage(self, data):
         # Retry only receipts that have never had a transport job. Failures and
@@ -200,9 +234,9 @@ class Coordinator:
                                 and not s.get('blocked') and s['id'] not in reserved), None)
             if destination:
                 now = time.time()
-                self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) "
-                                "VALUES(?,?,?,'queued',?,?,'auto',?,1)",
-                                (uuid.uuid4().hex[:12], receipt['pallet'], destination, now, now, receipt['bay']))
+                self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id,priority) "
+                                "VALUES(?,?,?,'queued',?,?,'auto',?,0,?)",
+                                (uuid.uuid4().hex[:12], receipt['pallet'], destination, receipt['created'], now, receipt['bay'], receipt['priority']))
                 message = destination + ' 자동 입고 대기'
             else:
                 message = row_letter + ' 선반 빈칸 대기'
@@ -219,6 +253,30 @@ class Coordinator:
                 self.db.execute("UPDATE jobs SET cancel_requested=1, updated=? WHERE id=?", (time.time(), job_id))
             self.db.commit()
             return {"ok": True}
+
+    def pause(self, job_id, resume=False):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM jobs WHERE id=? AND archived=0", (job_id,)).fetchone()
+            if not row or row['mode'] != 'auto' or row['status'] in TERMINAL:
+                raise ValueError('중단·재개할 자동 작업이 없습니다')
+            if not resume and row['status'] in {'unloading', 'withdrawing'}:
+                raise ValueError('하역·포크 회수 중에는 중단할 수 없습니다')
+            self.db.execute("UPDATE jobs SET pause_requested=?,updated=? WHERE id=?",
+                            (0 if resume else 1, time.time(), job_id))
+            self.db.commit()
+            return {'ok': True}
+
+    def control(self, data):
+        with self.lock:
+            action = data.get('action')
+            if action not in {'patrol', 'pickup', 'map', 'fleet'}:
+                raise ValueError('알 수 없는 Factory 조작입니다')
+            if not self.online():
+                raise ValueError('Factory 연결을 먼저 확인하세요')
+            if self.control_command:
+                raise ValueError('이전 조작 적용을 기다리는 중입니다')
+            self.control_command = {'id': uuid.uuid4().hex, 'action': action}
+            return {'ok': True, 'id': self.control_command['id']}
 
     def archive(self, data):
         """Remove finished records from the monitor, retaining the audit rows and live cargo."""
@@ -298,6 +356,8 @@ class Coordinator:
             self.snapshot = data
             self.seen = time.time()
             report = data.get("report")
+            if self.control_command and data.get('control_ack') == self.control_command['id']:
+                self.control_command = None
             if report:
                 row = self.db.execute("SELECT * FROM jobs WHERE id=? AND session=?",
                                       (report.get("id"), session)).fetchone()
@@ -336,30 +396,51 @@ class Coordinator:
                         continue
                     slot = next((s for s in data.get("slots", []) if s["id"] == row["destination"]), None)
                     if slot and not slot.get("occupied"):
-                        self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=? WHERE id=?",
-                                        (session, self.seen, row["id"]))
+                        self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=?,transport_started=? WHERE id=?",
+                                        (session, self.seen, self.seen, row["id"]))
                         current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
                         break
             self.queue_inbound_storage(data)
             busy = {j['vehicle_id'] for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE}
+            # A failed pickup leaves its pallet at the inbound bay. Do not
+            # silently skip it and dispatch the next queued pallet to the same
+            # truck. Archiving the failed job releases this operator hold.
+            busy.update(j['vehicle_id'] for j in self.rows()
+                        if j['mode'] == 'auto' and j['status'] == 'failed' and j['session'] == session)
             vehicles = {v.get('id'): v for v in data.get('simulation', {}).get('fleet', [])}
-            for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND status='queued' ORDER BY created"):
-                vehicle = vehicles.get(row['vehicle_id'])
-                if row['vehicle_id'] in busy or not vehicle or vehicle.get('loaded') or not battery_available or self.charging_command or self.battery_test_command:
+            occupied_zones = set().union(*(self.traffic_zones(j['source'], j['destination'])
+                                           for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE))
+            for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND status='queued' ORDER BY priority DESC, created, id"):
+                if row['pause_requested']:
                     continue
-                if row['vehicle_id'] == 1 and current:
+                job_zones = self.traffic_zones(row['source'], row['destination'])
+                if job_zones & occupied_zones:
+                    continue
+                if not battery_available or self.charging_command or self.battery_test_command:
+                    break
+                vehicle_id = row['vehicle_id']
+                if vehicle_id == 0:
+                    vehicle_id = next((id for id, vehicle in sorted(vehicles.items())
+                                       if id not in busy and not vehicle.get('loaded') and (id != 1 or current is None)), None)
+                    if vehicle_id is None:
+                        break
+                vehicle = vehicles.get(vehicle_id)
+                if vehicle_id in busy or not vehicle or vehicle.get('loaded'):
+                    continue
+                if vehicle_id == 1 and current:
                     continue
                 start = next((s for s in data.get('slots', []) if s['id'] == row['source']), None)
                 finish = next((s for s in data.get('slots', []) if s['id'] == row['destination']), None)
                 if not start or start.get('pallet') != row['pallet'] or not finish or finish.get('occupied') or finish.get('blocked'):
                     self.db.execute("UPDATE jobs SET status='failed',message='출발 또는 목적지 선반 상태가 변경됨',updated=? WHERE id=?", (self.seen, row['id']))
                     continue
-                self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=? WHERE id=?", (session, self.seen, row['id']))
-                busy.add(row['vehicle_id'])
+                self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=?,transport_started=?,vehicle_id=? WHERE id=?", (session, self.seen, self.seen, vehicle_id, row['id']))
+                busy.add(vehicle_id)
+                occupied_zones.update(job_zones)
             auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','moving','unloading','withdrawing')", (session,))]
             self.db.commit()
             receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
-            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command, "fleet_count_command": self.fleet_count_command, "auto_jobs": auto_jobs, "auto_ack": auto_ack}
+            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command, "fleet_count_command": self.fleet_count_command, "control_command": self.control_command, "auto_jobs": auto_jobs, "auto_ack": auto_ack}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -406,10 +487,16 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.coordinator.set_fleet_count(data)
             elif self.path == "/api/auto-jobs":
                 result = self.server.coordinator.create_auto(data)
+            elif self.path == "/api/control":
+                result = self.server.coordinator.control(data)
             elif self.path == "/api/jobs":
                 result = self.server.coordinator.create(data)
             elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):
                 result = self.server.coordinator.cancel(self.path.split("/")[3])
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/pause"):
+                result = self.server.coordinator.pause(self.path.split("/")[3])
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/resume"):
+                result = self.server.coordinator.pause(self.path.split("/")[3], resume=True)
             else:
                 self.reply(404, {"error": "not found"})
                 return

@@ -35,7 +35,7 @@ void AForkliftSafetyZone::OnConstruction(const FTransform& Transform)
 void AForkliftSafetyZone::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	if (!bDrawDebugZone || !ZoneVolume || !GetWorld()) return;
+	if (!bDrawDebugZone || !ZoneVolume || !GetWorld() || GetWorld()->WorldType != EWorldType::Editor) return;
 	const FColor Color = ZoneType == EForkliftSafetyZoneType::NoEntry ? FColor(255, 50, 45) : FColor(30, 190, 255);
 	DrawDebugBox(GetWorld(), ZoneVolume->GetComponentLocation(), ZoneVolume->GetScaledBoxExtent(),
 		ZoneVolume->GetComponentQuat(), Color, false, 0.f, 0, 2.f);
