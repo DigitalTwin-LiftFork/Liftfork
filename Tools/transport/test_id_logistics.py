@@ -19,6 +19,20 @@ class IdLogisticsTests(unittest.TestCase):
     def tearDown(self):
         self.c.db.close()
 
+    def test_outbound_by_live_pallet_or_rack_without_receipt(self):
+        for request in ({'pallet': 'P-071'}, {'source': 'a-01'}):
+            with self.subTest(request=request):
+                self.c.db.execute('DELETE FROM jobs')
+                self.slot('A-01').update(occupied=True, pallet='P-071')
+                self.sync()
+                result = self.c.outbound(request)
+                self.assertEqual(result['source'], 'A-01')
+                self.assertEqual(result['pallet'], 'P-071')
+                response = self.sync()
+                job = next(j for j in response['auto_jobs'] if j['id'] == result['id'])
+                self.assertEqual(job['vehicle_id'], 1)
+                self.assertEqual(job['status'], 'assigned')
+
     def sync(self):
         return self.c.sync(copy.deepcopy(self.data))
 

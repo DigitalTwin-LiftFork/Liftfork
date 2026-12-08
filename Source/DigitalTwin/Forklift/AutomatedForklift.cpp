@@ -2390,7 +2390,7 @@ void AAutomatedForklift::ToggleAutoPickup()
 		// A small negative ground offset means the fork is already near the
 		// support, rather than an instruction to drive below the stroke.
 		PickupPrepositionLiftTarget = Desired;
-		bPickupPrepositionLift = FMath::Abs(PickupPrepositionLiftTarget - LiftCm) > 3.f;
+		bPickupPrepositionLift = FMath::Abs(PickupPrepositionLiftTarget - LiftCm) > .5f;
 		PickupPrepositionLastLift = LiftCm;
 		PickupPrepositionLastProgressTime = GetWorld()->GetTimeSeconds();
 		UE_LOG(LogTemp, Warning, TEXT("[R16HD_PICKUP_PREHEIGHT] target=%s palletBottom=%.2f forkBottom=%.2f lift=%.2f targetLift=%.2f stroke=%.2f active=%d"), *GetNameSafe(AutoPickupSelectedPallet.Get()), Center.Z-Extent.Z, ForkBottom, LiftCm, PickupPrepositionLiftTarget, RequiredLiftStrokeCm, bPickupPrepositionLift);
@@ -2827,15 +2827,27 @@ bool AAutomatedForklift::TrySelectedPalletDepthDetection()
 		float RimOptical = 0.f;
 		FVector2D RimPixel;
 		if (!Project(LocalCenter, Openings[Index].Pixel, Openings[Index].Optical) ||
-			!Project(FVector(Side * 54.f, Y, 17.f), RimPixel, RimOptical)) return false;
+			!Project(FVector(Side * 54.f, Y, 16.f), RimPixel, RimOptical)) return false;
 		const auto DepthAt = [&](const FVector2D& Pixel)->float
 		{
 			const int32 X = FMath::Clamp(FMath::RoundToInt(Pixel.X), 0, W - 1);
 			const int32 YPixel = FMath::Clamp(FMath::RoundToInt(Pixel.Y), 0, H - 1);
 			return LatestDepthCm[YPixel * W + X];
 		};
-		Openings[Index].HoleDepth = DepthAt(Openings[Index].Pixel);
-		Openings[Index].RimDepth = DepthAt(RimPixel);
+		// Use a small patch: one edge pixel can hit the rack behind the pallet
+		// or the top surface rather than the front rail.
+		TArray<float> HoleSamples, RimSamples;
+		for (int32 DX = -2; DX <= 2; ++DX)
+		{
+			const float Hole = DepthAt(Openings[Index].Pixel + FVector2D(DX, 0));
+			const float Rim = DepthAt(RimPixel + FVector2D(DX, 0));
+			if (FMath::IsFinite(Hole) && Hole >= DepthMinimumCm) HoleSamples.Add(Hole);
+			if (FMath::IsFinite(Rim) && FMath::Abs(Rim - RimOptical) <= 15.f) RimSamples.Add(Rim);
+		}
+		if (HoleSamples.Num() < 3 || RimSamples.Num() < 3) return false;
+		HoleSamples.Sort(); RimSamples.Sort();
+		Openings[Index].HoleDepth = HoleSamples[HoleSamples.Num() / 2];
+		Openings[Index].RimDepth = RimSamples[RimSamples.Num() / 2];
 		if (!FMath::IsFinite(Openings[Index].HoleDepth) || !FMath::IsFinite(Openings[Index].RimDepth) ||
 			FMath::Abs(Openings[Index].RimDepth - RimOptical) > 35.f ||
 			Openings[Index].HoleDepth < Openings[Index].RimDepth + 8.f) return false;
@@ -2881,6 +2893,7 @@ bool AAutomatedForklift::TrySelectedPalletDepthDetection()
 void AAutomatedForklift::ProcessOpeningVision()
 {
 	if (!PalletSensorRenderTarget || !GetWorld()) return;
+	if (AutoPickupState == EAutoPickupState::Detecting && bPickupPrepositionLift) return;
 	const bool bAutoNeedsAnalysis = AutoPickupState == EAutoPickupState::Detecting || AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || AutoPickupState == EAutoPickupState::Inserting;
 	const bool bPreviewNeedsAnalysis = PalletSensorDisplayMode != 0;
 	const bool bExposureSweepNeedsReadback = bRgbExposureSweepActive && RgbExposureSweepPendingCaptureId > 0;
@@ -2946,6 +2959,10 @@ void AAutomatedForklift::ProcessOpeningVision()
 	// so a depth transport failure cannot hide the RGB diagnosis.
 	const double DepthReadStartSeconds = FPlatformTime::Seconds();
 	const bool bDepthAvailable = ReadSynchronizedDepthFrame();
+	// Validate both openings on the assigned pallet before considering global
+	// image regions from neighbouring racks or cargo. Depth contrast remains
+	// mandatory; a projected model alone never authorizes fork movement.
+	if (bAutoNeedsAnalysis && bDepthAvailable && TrySelectedPalletDepthDetection()) return;
 	LastVisionDepthReadMs = static_cast<float>((FPlatformTime::Seconds()-DepthReadStartSeconds)*1000.0);
 	const double CoarseStartSeconds = FPlatformTime::Seconds();
 	const int32 W=PalletSensorWidthPx,H=PalletSensorHeightPx,Step=2,SW=W/Step,SH=H/Step;
@@ -3488,13 +3505,16 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 	{
 		if (!AutoPickupSelectedPallet.IsValid()) { bPickupPrepositionLift = false; CancelAutoPickup(TEXT("예비 높이 조절 중 선택 대상이 사라졌습니다"), true); return; }
 		const float Error = PickupPrepositionLiftTarget - LiftCm;
-		if (FMath::Abs(Error) <= 2.f)
+		if (FMath::Abs(Error) <= .5f)
 		{
 			bPickupPrepositionLift = false; AutoPickupStateElapsed = 0.f;
 			OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1; OpeningDetection = FOpeningDetection();
 			LastTrackedOpeningDetection = FOpeningDetection(); LastTrackedOpeningTime = -BIG_NUMBER; LockedTargetMissFrames = 0;
 			bSavedLastValidVisionArtifact = bSavedFirstVisionFailureArtifact = false;
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_PICKUP_PREHEIGHT] reached attempt=%d lift=%.2f target=%.2f; waiting for fresh RGB-D"), AutoPickupAttemptId, LiftCm, PickupPrepositionLiftTarget);
+			// Discard frames taken while the camera was travelling vertically.
+			LastProcessedSensorFrameId = SensorFrameId;
+			return;
 		}
 		else
 		{

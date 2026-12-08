@@ -1195,9 +1195,16 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             }
             if (Work.Source.Len() != 4 || Row < 0 || Row >= 6 || Slot < 0 || Slot >= 36)
             { Fail(TEXT("출발 선반 번호 오류")); continue; }
-            Vehicle->GoToStation(Row, Slot);
+            // Approach the pallet's run-up point directly. The generic shelf
+            // arrival is too close to turn safely before an empty-truck pickup.
+            const auto* PickupSlam = Vehicle->FindComponentByClass<UForkliftSlamComponent>();
+            if (!PickupSlam || !PickupSlam->IsTrackingFresh(Now))
+            { Work.Message = TEXT("출고 준비: LiDAR / SLAM 추적 대기"); continue; }
+            if (!Vehicle->StartNavigationToSelectedPallet(Target, true))
+            { Work.Message = TEXT("출고 접근 경로 재확인: ") + Vehicle->GetNavigationStatus(); continue; }
             Work.Status = TEXT("picking");
-            Work.Message = TEXT("출발 선반으로 주행 중");
+            Work.bStartedPickup = true;
+            Work.Message = TEXT("출고 선반 중앙 준비 지점으로 이동 중");
             Work.StageStarted = Now;
             continue;
         }
@@ -1205,11 +1212,16 @@ void UForkliftTransportComponent::UpdateAutoJobs()
         {
             if (!Work.bStartedPickup)
             {
-                if (Vehicle->IsNavigationActive() || Vehicle->HasPendingWorkStation() || Vehicle->IsRackHeightAlignmentActive())
+                if (Vehicle->IsNavigationActive() || Vehicle->HasPendingWorkStation())
                 { Work.Message = Vehicle->GetNavigationStatus(); continue; }
                 if (Vehicle->GetNavigationStatus().Contains(TEXT("선반 앞 도착")) ||
-                    Vehicle->GetNavigationStatus().Contains(TEXT("삽입구 확인")))
+                    Vehicle->GetNavigationStatus().Contains(TEXT("삽입구 확인")) || Vehicle->IsRackHeightAlignmentActive())
                 {
+                    // The selected pallet's opening height is prepared after
+                    // final chassis alignment. Do not wait for the older rack
+                    // camera search at the previous (travel) fork height.
+                    Vehicle->RackHeightTarget.Reset();
+                    Vehicle->RackHeightCommand = 0.f;
                     if (Vehicle->StartNavigationToSelectedPallet(Target, true))
                     {
                         Work.bStartedPickup = true;

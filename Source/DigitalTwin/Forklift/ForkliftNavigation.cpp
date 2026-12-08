@@ -400,7 +400,8 @@ bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet, bool bM
 		? (Axis.Y >= 0.f ? 1.f : -1.f)
 		: (FVector::DotProduct(GetActorLocation() - PalletPosition, Axis) >= 0.f ? 1.f : -1.f);
 	const FVector Outward = Axis * Side;
-	const FVector StagingWorld = PalletPosition + Outward * 400.f;
+	FVector StagingWorld = PalletPosition + Outward * 400.f;
+	StagingWorld.Z = GetActorLocation().Z;
 	// Keep one world-to-map transform for the entire assigned pickup route.
 	// Re-anchoring it from drifting SLAM estimates each frame moves a fixed
 	// map goal in world space and eventually makes the route unreachable.
@@ -412,7 +413,12 @@ bool AAutomatedForklift::StartNavigationToSelectedPallet(AActor* Pallet, bool bM
 	const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*Slam);
 	const FVector WorldDelta = StagingWorld - GetActorLocation();
 	const FVector2D StagingMap = GetNavigationMapPose() + NavRotate(FVector2D(WorldDelta.X, WorldDelta.Y), -MapToWorldYaw);
-	const bool bNeedsPrestage = FVector::Dist2D(GetActorLocation(), StagingWorld) > 800.f;
+	const FVector ApproachForward = -Outward;
+	const FVector ApproachRight(-ApproachForward.Y, ApproachForward.X, 0.f);
+	const float CenterlineOffset = FMath::Abs(FVector::DotProduct(GetActorLocation() - StagingWorld, ApproachRight));
+	const float InitialHeadingError = FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, ApproachForward.Rotation().Yaw));
+	const bool bNeedsPrestage = FVector::Dist2D(GetActorLocation(), StagingWorld) > 800.f ||
+		CenterlineOffset > 40.f || InitialHeadingError > 15.f;
 	const FVector PrestageWorld = StagingWorld + Outward * 700.f;
 	const FVector PrestageDelta = PrestageWorld - GetActorLocation();
 	const FVector2D PrestageMap = GetNavigationMapPose() + NavRotate(FVector2D(PrestageDelta.X, PrestageDelta.Y), -MapToWorldYaw);
@@ -1445,28 +1451,34 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 	{
 		const FVector PalletLocal = GetActorTransform().InverseTransformPosition(NavigationPickupTarget->GetActorLocation());
 		const float HeadingError = FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw)));
-		bPalletApproachWindow = PalletLocal.X >= 260.f && PalletLocal.X <= 410.f &&
-			FMath::Abs(StagingError.Y) <= 20.f && HeadingError <= FMath::DegreesToRadians(15.f);
+		bPalletApproachWindow = PalletLocal.X >= 340.f && PalletLocal.X <= 410.f &&
+			FMath::Abs(StagingError.Y) <= 8.f && HeadingError <= FMath::DegreesToRadians(3.f);
 		if (!bNavigationPickupPrestage) bPickupStagingCorridor |= bPalletApproachWindow;
 	}
 	const bool bPickupTurnCorridor = bNavigationPickupTurnStage && FVector2D::Distance(Pose, NavigationGoal) <= 100.f;
 	const bool bPickupPrestageCorridor = bNavigationPickupPrestage && !bNavigationPickupTurnStage && StagingError.X >= -650.f &&
-		StagingError.X <= 250.f && FMath::Abs(StagingError.Y) <= 25.f;
+		StagingError.X <= 250.f && FMath::Abs(StagingError.Y) <= 25.f &&
+		FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))) <= FMath::DegreesToRadians(5.f);
 	if (bNavigationPickupTask && bNavigationPickupPrestage && !bNavigationPickupTurnStage &&
 		!bOtherPalletBlocksPickupLane &&
-		!bPickupPrestageCorridor && NavigationPickupTarget.IsValid() &&
+		!bPickupPrestageCorridor && StagingError.X > -500.f && NavigationPickupTarget.IsValid() &&
 		FVector2D::Distance(Pose, NavigationGoal) < 900.f && FMath::Abs(StagingError.Y) < 180.f)
 	{
 		const FVector2D ApproachAxis(FMath::Cos(NavigationPickupHeadingWorldRad), FMath::Sin(NavigationPickupHeadingWorldRad));
-		const FVector2D GoalWorld = FVector2D(NavigationPickupTarget->GetActorLocation()) - ApproachAxis * 400.f;
-		const FVector2D ToGoal = GoalWorld - FVector2D(GetActorLocation());
+		// Track a point ahead on the insertion line. A fixed point at the
+		// rack lets a diagonal approach converge only when turning room is gone.
+		const FVector2D SideAxis(-ApproachAxis.Y, ApproachAxis.X);
+		const FVector2D ToPallet = FVector2D(NavigationPickupTarget->GetActorLocation() - GetActorLocation());
+		const float CrossTrack = FVector2D::DotProduct(ToPallet, SideAxis);
+		const FVector2D ToGoal = ApproachAxis * 140.f + SideAxis * CrossTrack;
 		const float TurnError = FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw,
 			FMath::RadiansToDegrees(FMath::Atan2(ToGoal.Y, ToGoal.X)));
 		const float Speed = 30.f;
 		const float Wheelbase = FMath::Max(1.f, Dimensions.WheelbaseCm);
 		const float MaxSteerAngle = FMath::Atan(Wheelbase / FMath::Max(1.f, Motion.AutoFrontTurningRadiusCm));
 		const float MaxTurnRate = FMath::RadiansToDegrees(Speed / Wheelbase * FMath::Tan(MaxSteerAngle));
-		const float TurnRate = FMath::Clamp(TurnError * 1.5f, -MaxTurnRate, MaxTurnRate);
+		const float TurnRate = FMath::Clamp(FMath::RadiansToDegrees(
+			2.f * Speed * FMath::Sin(FMath::DegreesToRadians(TurnError)) / ToGoal.Size()), -MaxTurnRate, MaxTurnRate);
 		FHitResult ClearanceHit;
 		if (!WouldForkRotationHitFixedObstacle(TurnRate * Dt) &&
 			!SweepForkliftBody(GetActorForwardVector() * Speed, TEXT("pickup aisle alignment"), ClearanceHit, false))
@@ -1485,19 +1497,25 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		const FVector PalletLocal = GetActorTransform().InverseTransformPosition(NavigationPickupTarget->GetActorLocation());
 		if (PalletLocal.X > 260.f && PalletLocal.X < 1300.f)
 		{
-			// Steer toward the pallet centre from farther back. A nearby staging
-			// point demands a sharp turn and causes repeated overshoot and reverse.
-			const FVector2D GoalWorld = FVector2D(NavigationPickupTarget->GetActorLocation());
-			const FVector2D ToGoal = GoalWorld - FVector2D(GetActorLocation());
-			const float TurnError = FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw,
-				FMath::RadiansToDegrees(FMath::Atan2(ToGoal.Y, ToGoal.X)));
+			const float AxisYaw = FMath::RadiansToDegrees(NavigationPickupHeadingWorldRad);
+			const float CrossTrackCorrection = FMath::RadiansToDegrees(FMath::Atan2(StagingError.Y, 140.f));
+			const float TurnError = FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, AxisYaw + CrossTrackCorrection);
 			const float HeadingErrorDeg = FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw,
 				FMath::RadiansToDegrees(NavigationPickupHeadingWorldRad)));
 			if (PalletLocal.X < 450.f &&
-				(FMath::Abs(StagingError.Y) > 20.f || HeadingErrorDeg > 15.f))
+				(FMath::Abs(StagingError.Y) > 10.f || HeadingErrorDeg > 5.f))
 			{
-				if (!TryNavigationBackOut(TEXT("팔레트 앞 정렬 공간 재확보")))
-					BeginNavigationRecovery(TEXT("팔레트 앞 정렬 공간 재확보"));
+				const FVector Axis(FMath::Cos(NavigationPickupHeadingWorldRad), FMath::Sin(NavigationPickupHeadingWorldRad), 0.f);
+				const FVector Runup = NavigationPickupTarget->GetActorLocation() - Axis * 1100.f;
+				const FVector Delta = Runup - GetActorLocation();
+				const float MapYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - GetNavigationHeading(*S);
+				NavigationPickupPrestageGoal = Pose + NavRotate(FVector2D(Delta.X, Delta.Y), -MapYaw);
+				NavigationGoal = NavigationPickupPrestageGoal;
+				bNavigationPickupPrestage = true;
+				NavigationRoute.Reset();
+				NavigationReplanTime = 0.f;
+				NavigationProgressTime = Now;
+				NavigationStatus = TEXT("출고 정면 정렬: 먼 준비 지점으로 재접근");
 				return;
 			}
 			FHitResult ClearanceHit;
@@ -1604,7 +1622,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 				if (MonitorPickupTarget.Get() != PickupTarget && (!PickupController || PickupController->GetSelectedWorkTarget() != PickupTarget))
 				{ StopNavigation(); NavigationStatus = TEXT("선택 대상이 바뀌어 자동 집기를 중지했습니다"); return; }
 				const float HeadingError = FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw));
-				if (FMath::Abs(HeadingError) > FMath::DegreesToRadians(bPalletApproachWindow ? 15.f : 3.f))
+				if (FMath::Abs(HeadingError) > FMath::DegreesToRadians(3.f))
 				{
 					if (bBridgingScan) { NavigationStatus = TEXT("파레트 정면 정렬 대기: LiDAR 위치 확인 중"); return; }
 					const float TurnRate = FMath::Clamp(FMath::RadiansToDegrees(HeadingError) * 2.f, -15.f, 15.f);
@@ -1614,7 +1632,10 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 					const bool bBackAwayToAlign = PalletLocal.X > 0.f && PalletLocal.X < 500.f && FMath::Abs(HeadingError) > FMath::DegreesToRadians(8.f);
 					// A rolling steering correction must leave room for the fork tips;
 					// Back away while turning if the pallet is already close.
-					SteerInput = (bBackAwayToAlign ? -TurnRate : TurnRate) / FMath::Max(1.f, Motion.SteeringRateDegPerSec);
+					const float Speed = bBackAwayToAlign ? -12.f : 8.f;
+					const float Wheelbase = FMath::Max(1.f, Dimensions.WheelbaseCm);
+					const float MaxSteer = FMath::Atan(Wheelbase / FMath::Max(1.f, Motion.AutoFrontTurningRadiusCm));
+					SteerInput = FMath::Clamp(FMath::Atan(FMath::DegreesToRadians(TurnRate) * Wheelbase / Speed) / MaxSteer, -1.f, 1.f);
 					DriveInput = bBackAwayToAlign ? -12.f / FMath::Max(1.f, Motion.ReverseSpeedCmPerSec)
 						: 8.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec);
 					NavigationStatus = FString::Printf(TEXT("선택 파레트 정면 정렬 %.1f도 (%s)"), FMath::RadiansToDegrees(HeadingError), bBackAwayToAlign ? TEXT("후진") : TEXT("전진"));
@@ -1806,9 +1827,10 @@ FollowNavigationRoute:
 	const FVector PickupLocal = bNavigationPickupTask && NavigationPickupTarget.IsValid()
 		? GetActorTransform().InverseTransformPosition(NavigationPickupTarget->GetActorLocation()) : FVector::ZeroVector;
 	const bool bAllowPickupReposition = bNavigationPickupTask && !bCarryingLoad &&
-		FVector2D::Distance(Pose, NavigationGoal) < 500.f && PickupLocal.X > 220.f && PickupLocal.X < 1000.f &&
+		((bNavigationPickupPrestage && Target.X < 0.f) ||
+		(FVector2D::Distance(Pose, NavigationGoal) < 500.f && PickupLocal.X > 220.f && PickupLocal.X < 1000.f &&
 		(FMath::Abs(Target.Y) > 80.f || Target.X < 0.f ||
-		FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(10.f));
+		FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(10.f))));
 	for (const int32 HorizonSteps : {25, 8})
 	{
 		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f, CruiseSpeed})

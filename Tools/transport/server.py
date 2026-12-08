@@ -185,20 +185,26 @@ class Coordinator:
             return {'id': key, 'pallet': pallet, 'bay': bay['id']}
 
     def outbound(self, data):
-        """Resolve a receipt ID against live storage and reserve a free exit."""
+        """Resolve a live rack or pallet ID and reserve a free exit."""
         with self.lock:
             if not self.online():
                 raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
             priority = self.priority(data)
             receipt_id = str(data.get('receipt_id', '')).strip()
-            receipt = self.db.execute('SELECT * FROM receipts WHERE id=?', (receipt_id,)).fetchone()
-            if receipt is None or receipt['status'] != 'spawned':
-                raise ValueError('보관 중인 입고 ID를 선택하세요')
-            pallet = receipt['pallet']
+            pallet = str(data.get('pallet', '')).strip()
+            rack = str(data.get('source', '')).strip().upper()
+            if not pallet and not rack and receipt_id:
+                receipt = self.db.execute('SELECT * FROM receipts WHERE id=?', (receipt_id,)).fetchone()
+                if receipt is not None and receipt['status'] == 'spawned':
+                    pallet = receipt['pallet']
             source = next((s for s in self.snapshot.get('slots', [])
-                           if not s.get('kind') and s.get('occupied') and s.get('pallet') == pallet), None)
+                           if not s.get('kind') and s.get('occupied') and s.get('pallet')
+                           and (not rack or s['id'] == rack)
+                           and (not pallet or s.get('pallet') == pallet)
+                           and (rack or pallet)), None)
             if source is None:
-                raise ValueError('선택한 입고 ID의 화물이 현재 보관 선반에 없습니다')
+                raise ValueError('해당 선반 번호 또는 팔레트 번호가 현재 보관 선반에 없습니다')
+            pallet = source['pallet']
             jobs = self.rows()
             if any(j['pallet'] == pallet and j['status'] not in TERMINAL for j in jobs):
                 raise ValueError('해당 팔레트에 진행 중인 작업이 있습니다')
@@ -215,7 +221,7 @@ class Coordinator:
                             "VALUES(?,?,?,'queued',?,?,'auto',?,0,?)",
                             (key, pallet, destination, now, now, source['id'], priority))
             self.db.commit()
-            return {'id': key, 'receipt_id': receipt_id, 'pallet': pallet, 'destination': destination}
+            return {'id': key, 'receipt_id': receipt_id, 'source': source['id'], 'pallet': pallet, 'destination': destination}
 
     def queue_inbound_storage(self, data):
         # Retry only receipts that have never had a transport job. Failures and
@@ -402,11 +408,8 @@ class Coordinator:
                         break
             self.queue_inbound_storage(data)
             busy = {j['vehicle_id'] for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE}
-            # A failed pickup leaves its pallet at the inbound bay. Do not
-            # silently skip it and dispatch the next queued pallet to the same
-            # truck. Archiving the failed job releases this operator hold.
-            busy.update(j['vehicle_id'] for j in self.rows()
-                        if j['mode'] == 'auto' and j['status'] == 'failed' and j['session'] == session)
+            # Terminal failures release the vehicle. Live load state still
+            # prevents assigning a second job to a truck carrying a pallet.
             vehicles = {v.get('id'): v for v in data.get('simulation', {}).get('fleet', [])}
             occupied_zones = set().union(*(self.traffic_zones(j['source'], j['destination'])
                                            for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE))
@@ -461,7 +464,7 @@ class Handler(BaseHTTPRequestHandler):
         if self.path == "/":
             self.reply(200, Path(__file__).with_name("index.html").read_bytes(), "text/html; charset=utf-8")
         elif self.path == "/api/health":
-            self.reply(200, {"service": "LiftforkTransport", "project_root": str(Path(__file__).resolve().parents[2]), "features": ["zone-storage", "outbound-by-id"]})
+            self.reply(200, {"service": "LiftforkTransport", "project_root": str(Path(__file__).resolve().parents[2]), "features": ["zone-storage", "outbound-by-id", "outbound-by-rack-pallet"]})
         elif self.path == "/api/state":
             self.reply(200, self.server.coordinator.state())
         else:
