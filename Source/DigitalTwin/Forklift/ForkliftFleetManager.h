@@ -25,7 +25,7 @@ public:
 	bool SetTotalVehicleCount(AAutomatedForklift* LeadForklift, int32 Total, FString& Error);
 
 private:
-	bool DeployFleet(AAutomatedForklift* LeadForklift, int32 TargetWorkers = 3);
+	bool DeployFleet(AAutomatedForklift* LeadForklift, int32 TargetWorkers = 2);
 	bool IsSpawnAreaClear(const FVector& Location, const AAutomatedForklift* IgnoreForklift) const;
 	void UpdateDeadlockHandling(float DeltaSeconds);
 	void TryStartPlayerDeliveryTasks();
@@ -89,5 +89,5 @@ private:
 	bool bFleetMoving = false;
 	int32 NextFleetId = 0;
 	static constexpr int32 PatrolFleetSize = 3;
-	int32 ConfiguredWorkerCount = 3;
+	int32 ConfiguredWorkerCount = 2;
 };

@@ -117,8 +117,8 @@ class Coordinator:
             if not self.online():
                 raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
             total = data.get('total')
-            if isinstance(total, bool) or not isinstance(total, int) or total not in range(1, 5):
-                raise ValueError('전체 차량 수는 1~4대입니다')
+            if isinstance(total, bool) or not isinstance(total, int) or total != 3:
+                raise ValueError('전체 차량 수는 3대로 고정입니다')
             if self.fleet_count_command:
                 raise ValueError('이전 차량 수 변경이 반영되는 중입니다')
             active = [j for j in self.rows() if j['mode'] == 'auto' and j['status'] not in TERMINAL]
@@ -420,8 +420,11 @@ class Coordinator:
                     break
                 vehicle_id = row['vehicle_id']
                 if vehicle_id == 0:
-                    vehicle_id = next((id for id, vehicle in sorted(vehicles.items())
-                                       if id not in busy and not vehicle.get('loaded') and (id != 1 or current is None)), None)
+                    next_vehicle = getattr(self, 'next_auto_vehicle_id', 1)
+                    ordered_ids = sorted((id for id in vehicles if id in (1, 2, 3)),
+                                         key=lambda id: (id - next_vehicle) % 3)
+                    vehicle_id = next((id for id in ordered_ids
+                                       if id not in busy and not vehicles[id].get('loaded') and (id != 1 or current is None)), None)
                     if vehicle_id is None:
                         break
                 vehicle = vehicles.get(vehicle_id)
@@ -436,6 +439,7 @@ class Coordinator:
                     continue
                 self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=?,transport_started=?,vehicle_id=? WHERE id=?", (session, self.seen, self.seen, vehicle_id, row['id']))
                 busy.add(vehicle_id)
+                self.next_auto_vehicle_id = vehicle_id % 3 + 1
                 occupied_zones.update(job_zones)
             auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','moving','unloading','withdrawing')", (session,))]
             self.db.commit()

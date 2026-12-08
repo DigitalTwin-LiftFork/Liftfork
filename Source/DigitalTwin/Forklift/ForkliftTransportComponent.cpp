@@ -74,7 +74,7 @@ void UForkliftTransportComponent::BeginPlay()
 	BatteryPercent = FMath::Clamp(BatteryPercent, 0.f, 100.f);
 	Session = FGuid::NewGuid().ToString(EGuidFormats::Digits);
 	if (Forklift.IsValid())
-		GetWorld()->GetTimerManager().SetTimer(PollTimer, this, &UForkliftTransportComponent::Sync, .5f, true, 1.f);
+		GetWorld()->GetTimerManager().SetTimer(PollTimer, this, &UForkliftTransportComponent::Sync, .2f, true, 1.f);
 }
 
 void UForkliftTransportComponent::TickComponent(float Dt, ELevelTick Type, FActorComponentTickFunction* Function)

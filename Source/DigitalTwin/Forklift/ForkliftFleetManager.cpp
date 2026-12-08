@@ -59,6 +59,7 @@ bool AForkliftFleetManager::IsSpawnAreaClear(const FVector& Location, const AAut
 
 bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 TargetWorkers)
 {
+	TargetWorkers = FMath::Clamp(TargetWorkers, 0, 2);
 	if (!GetWorld() || !IsValid(LeadForklift)) return false;
 	if (PatrolForklifts.Num() >= TargetWorkers) return true;
 	const int32 Missing = TargetWorkers - PatrolForklifts.Num();
@@ -120,7 +121,7 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 
 
 bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklift, int32 Total, FString& Error)
 {
-	if (!IsValid(LeadForklift) || Total < 1 || Total > 4) { Error = TEXT("전체 차량 수는 1~4대입니다"); return false; }
+	if (!IsValid(LeadForklift) || Total != 3) { Error = TEXT("전체 차량 수는 3대로 고정입니다"); return false; }
 	if (bStagingOperationActive || bStagingPreparationPending || bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty())
 	{ Error = TEXT("편대 작업 중에는 차량 수를 변경할 수 없습니다"); return false; }
 	RegisterForklift(LeadForklift);
