@@ -1,5 +1,8 @@
 #include "Forklift/AutomatedForklift.h"
+#include "Forklift/ForkliftTransportComponent.h"
 #include "Forklift/ForkliftPlayerController.h"
+#include "Forklift/FactoryTrafficTestCart.h"
+#include "Forklift/ForkliftSafetyZone.h"
 #include "Forklift/Pallet.h"
 #include "Forklift/WoodPallet.h"
 #include "Forklift/ForkliftNavigationSensorComponent.h"
@@ -58,6 +61,7 @@ UStaticMeshComponent* AAutomatedForklift::CreateVisual(const TCHAR* Name, UScene
 AAutomatedForklift::AAutomatedForklift()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	TransportCoordinator = CreateDefaultSubobject<UForkliftTransportComponent>(TEXT("TransportCoordinator"));
 	BodyCollision = CreateDefaultSubobject<UBoxComponent>(TEXT("BodyCollision"));
 	SetRootComponent(BodyCollision);
 	BodyCollision->SetCollisionProfileName(TEXT("Pawn"));
@@ -205,7 +209,18 @@ NavigationSensor->SetRelativeLocation(
 	PalletSensorDepthRenderTarget->ClearColor = FLinearColor::Black;
 	PalletSensorDepthRenderTarget->InitCustomFormat(960, 540, PF_FloatRGBA, false);
 	PalletSensorDepthCapture->TextureTarget = PalletSensorDepthRenderTarget;
+#if WITH_EDITORONLY_DATA
+	if (PalletSensorRenderTarget) PalletSensorRenderTarget->AssetImportData = nullptr;
+	if (PalletSensorDepthRenderTarget) PalletSensorDepthRenderTarget->AssetImportData = nullptr;
+#endif
 
+	ForkBackrestCollision = CreateDefaultSubobject<UBoxComponent>(TEXT("ForkBackrestCollision"));
+	ForkBackrestCollision->SetupAttachment(ForkCarriage);
+	ForkBackrestCollision->SetBoxExtent(FVector(5.f, 40.f, 35.f));
+	ForkBackrestCollision->SetRelativeLocation(FVector(15.f, 0.f, 35.f));
+	ForkBackrestCollision->SetCollisionProfileName(TEXT("BlockAllDynamic"));
+	ForkBackrestCollision->SetCollisionEnabled(ECollisionEnabled::QueryAndPhysics);
+	ForkBackrestCollision->SetSimulatePhysics(false);
 	ForkCarriageVisual = CreateVisual(TEXT("ForkCarriageVisual_ReplaceMesh"), ForkCarriage);
 	LeftForkVisual = CreateVisual(TEXT("LeftForkVisual_ReplaceMesh"), ForkCarriage);
 	RightForkVisual = CreateVisual(TEXT("RightForkVisual_ReplaceMesh"), ForkCarriage);
@@ -254,7 +269,23 @@ NavigationSensor->SetRelativeLocation(
 	bUseControllerRotationRoll = false;
 }
 
-void AAutomatedForklift::OnConstruction(const FTransform& Transform) { Super::OnConstruction(Transform); ApplyDimensions(); }
+void AAutomatedForklift::OnConstruction(const FTransform& Transform) {
+    Super::OnConstruction(Transform); ApplyDimensions();
+#if WITH_EDITORONLY_DATA
+	if (PalletSensorRenderTarget) PalletSensorRenderTarget->AssetImportData = nullptr;
+	if (PalletSensorDepthRenderTarget) PalletSensorDepthRenderTarget->AssetImportData = nullptr;
+#endif
+}
+void AAutomatedForklift::PostLoad()
+{
+	Super::PostLoad();
+#if WITH_EDITORONLY_DATA
+	// Generated camera targets have no imported source file. Inherited CDO import
+	// metadata is a private editor object and cannot be serialized into a level.
+	if (PalletSensorRenderTarget) PalletSensorRenderTarget->AssetImportData = nullptr;
+	if (PalletSensorDepthRenderTarget) PalletSensorDepthRenderTarget->AssetImportData = nullptr;
+#endif
+}
 void AAutomatedForklift::BeginPlay()
 {
 	Super::BeginPlay();
@@ -279,6 +310,8 @@ void AAutomatedForklift::BeginPlay()
 	// Constraints must see the final chassis pose. Configuring them before this
 	// placement correction created an implicit first-frame displacement.
 	ConfigureKinematicForkMechanism();
+	// Existing Factory actors can retain the former default as a serialized value.
+	if (FMath::IsNearlyEqual(ForkLoadFrictionCoefficient, .25f)) ForkLoadFrictionCoefficient = .65f;
 	ForkContactPhysicalMaterial = NewObject<UPhysicalMaterial>(this, TEXT("ForkLoadContactMaterial"));
 	ForkContactPhysicalMaterial->Friction = FMath::Max(0.f, ForkLoadFrictionCoefficient);
 	ForkContactPhysicalMaterial->Restitution = .02f;
@@ -549,6 +582,10 @@ void AAutomatedForklift::UpdatePalletSensorSettings()
 	PalletSensorDepthCapture->FOVAngle = PalletSensorFieldOfViewDeg;
 	PalletSensorDepthCapture->CaptureSource = ESceneCaptureSource::SCS_SceneDepth;
 	PalletSensorDepthCapture->TextureTarget = PalletSensorDepthRenderTarget;
+#if WITH_EDITORONLY_DATA
+	if (PalletSensorRenderTarget) PalletSensorRenderTarget->AssetImportData = nullptr;
+	if (PalletSensorDepthRenderTarget) PalletSensorDepthRenderTarget->AssetImportData = nullptr;
+#endif
 
 	if (PalletSensorRenderTarget->SizeX != PalletSensorWidthPx || PalletSensorRenderTarget->SizeY != PalletSensorHeightPx || PalletSensorRenderTarget->GetFormat() != PF_B8G8R8A8)
 	{
@@ -583,6 +620,9 @@ void AAutomatedForklift::SetupPlayerInputComponent(UInputComponent* Input)
 	Input->BindAction(TEXT("ForkliftSpawnPallet"), IE_Pressed, this, &AAutomatedForklift::SpawnPallet);
 	Input->BindAction(TEXT("ForkliftPalletInteract"), IE_Pressed, this, &AAutomatedForklift::InteractWithPallet);
 	Input->BindKey(EKeys::K, IE_Pressed, this, &AAutomatedForklift::ToggleCollisionDebug);
+	Input->BindKey(EKeys::Y, IE_Pressed, this, &AAutomatedForklift::ToggleFleetOperation);
+	Input->BindKey(EKeys::T, IE_Pressed, this, &AAutomatedForklift::ToggleTrafficTestCart);
+	Input->BindKey(EKeys::X, IE_Pressed, this, &AAutomatedForklift::ToggleManualEmergencyStop);
 	Input->BindKey(EKeys::V, IE_Pressed, this, &AAutomatedForklift::TogglePalletSensorDisplay);
 	Input->BindKey(EKeys::N, IE_Pressed, this, &AAutomatedForklift::TogglePalletSensorCapture);
 	Input->BindKey(EKeys::O, IE_Pressed, this, &AAutomatedForklift::ToggleVisionDebugView);
@@ -609,6 +649,212 @@ void AAutomatedForklift::SetupPlayerInputComponent(UInputComponent* Input)
 	Input->BindKey(EKeys::M, IE_Pressed, this, &AAutomatedForklift::ToggleSlamMapDebug);
 
 
+}
+
+void AAutomatedForklift::ToggleTrafficTestCart()
+{
+	if (IsValid(TrafficTestCart))
+	{
+		TrafficTestCart->Destroy();
+		TrafficTestCart = nullptr;
+		UE_LOG(LogTemp, Log, TEXT("[FACTORY_TRAFFIC_TEST] crossing cart removed"));
+		if (GEngine) GEngine->AddOnScreenDebugMessage(-1, 2.f, FColor::Cyan, TEXT("교차 통행 테스트 카트 제거"));
+		return;
+	}
+	if (!GetWorld()) return;
+	const FVector Forward = GetActorForwardVector();
+	const FVector Right = GetActorRightVector();
+	const float FloorZ = GetActorLocation().Z - Dimensions.BodyHeightCm * .5f;
+	const FVector SpawnLocation = GetActorLocation() + Forward * 700.f - Right * 400.f + FVector(0.f, 0.f, 100.f - Dimensions.BodyHeightCm * .5f);
+	const FRotator SpawnRotation(0.f, GetActorRotation().Yaw, 0.f);
+	FActorSpawnParameters Params;
+	Params.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+	TrafficTestCart = GetWorld()->SpawnActor<AFactoryTrafficTestCart>(AFactoryTrafficTestCart::StaticClass(), SpawnLocation, SpawnRotation, Params);
+	if (IsValid(TrafficTestCart))
+	{
+		SafetyInterlockStatus = TEXT("교차 통행 테스트 카트 운행 중");
+		UE_LOG(LogTemp, Log, TEXT("[FACTORY_TRAFFIC_TEST] spawned relative to forklift at floorZ=%.1f"), FloorZ);
+		if (GEngine) GEngine->AddOnScreenDebugMessage(-1, 3.f, FColor::Cyan, TEXT("테스트 카트가 지게차 앞을 왕복합니다. W로 접근해 안전 정지를 확인하세요."));
+	}
+}
+
+void AAutomatedForklift::ToggleManualEmergencyStop()
+{
+	bManualEmergencyStopActive = !bManualEmergencyStopActive;
+	if (bManualEmergencyStopActive)
+	{
+		StopNavigation();
+		CancelAutoPickup(TEXT("비상 정지 입력(X)"), false);
+		DriveInput = SteerInput = LiftInput = ReachInput = SideShiftInput = 0.f;
+		AutoDriveInput = AutoSteerInput = AutoLiftInput = AutoReachInput = AutoSideShiftInput = 0.f;
+		SafetyInterlockStatus = TEXT("비상 정지 활성 — X를 다시 눌러 해제");
+	}
+	else
+	{
+		SafetyInterlockStatus = TEXT("비상 정지 해제 — 주행 명령 대기");
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[FACTORY_SAFETY] emergency stop %s"), bManualEmergencyStopActive ? TEXT("activated") : TEXT("released"));
+	if (GEngine) GEngine->AddOnScreenDebugMessage(-1, 3.f,
+		bManualEmergencyStopActive ? FColor::Red : FColor::Green,
+		bManualEmergencyStopActive ? TEXT("비상 정지 활성 — X로 해제") : TEXT("비상 정지 해제"));
+}
+
+float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPerSec, float DeltaSeconds)
+{
+	if (bManualEmergencyStopActive)
+	{
+		SafetyInterlockStatus = TEXT("비상 정지 활성 — X를 다시 눌러 해제");
+	}
+	else if (!BodyCollision || !GetWorld())
+	{
+		SafetyInterlockStatus = TEXT("안전 감시 대기");
+	}
+	else
+	{
+		SafetyInterlockStatus = TEXT("안전 감시 정상");
+		SafetyClearPathHoldRemainingSeconds = FMath::Max(0.f, SafetyClearPathHoldRemainingSeconds - DeltaSeconds);
+		const float DirectionSign = !FMath::IsNearlyZero(RequestedSpeedCmPerSec)
+			? FMath::Sign(RequestedSpeedCmPerSec) : FMath::Sign(CurrentForwardSpeedCmPerSec);
+		if (FMath::IsNearlyZero(DirectionSign))
+		{
+			SafetyInterlockStatus = TEXT("안전 감시 정상");
+		}
+		else
+		{
+			const FVector TravelDirection = GetActorForwardVector() * DirectionSign;
+			const FVector BodyExtent = BodyCollision->GetScaledBoxExtent();
+			const float Speed = FMath::Abs(CurrentForwardSpeedCmPerSec);
+			const float Brake = FMath::Max(1.f, FMath::Min(BrakeDecelerationCmPerSec2, GroundFrictionCoefficient * 980.f));
+			const float LookAheadCm = FMath::Max(180.f,
+				FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStoppingMarginCm);
+			FCollisionObjectQueryParams ObjectTypes;
+			ObjectTypes.AddObjectTypesToQuery(ECC_WorldDynamic);
+			ObjectTypes.AddObjectTypesToQuery(ECC_PhysicsBody);
+			ObjectTypes.AddObjectTypesToQuery(ECC_Pawn);
+			FCollisionObjectQueryParams StaticObjectTypes;
+			StaticObjectTypes.AddObjectTypesToQuery(ECC_WorldStatic);
+			FCollisionQueryParams QueryParams(SCENE_QUERY_STAT(FactoryTrafficSafetyEnvelope), false, this);
+			TArray<UBoxComponent*> SafetyParts = { BodyCollision.Get(), LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(),
+				LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), ForkBackrestCollision.Get(),
+				LeftForkCollision.Get(), RightForkCollision.Get() };
+			GetSupportedPalletShapes(SafetyParts);
+			TArray<FOverlapResult> NearbyOverlaps;
+			AActor* BlockingTraffic = nullptr;
+			for (const UBoxComponent* Part : SafetyParts)
+			{
+				if (!Part) continue;
+				FVector PartExtent = Part->GetScaledBoxExtent();
+				PartExtent.X += LookAheadCm * .5f;
+				PartExtent.Y += SafetyFootprintMarginCm;
+				FQuat PartRotation = Part->GetComponentQuat();
+				if (DirectionSign < 0.f) PartRotation = FQuat(FVector::UpVector, PI) * PartRotation;
+				const FVector PartQueryCenter = Part->GetComponentLocation() + TravelDirection * (LookAheadCm * .5f);
+				NearbyOverlaps.Reset();
+				GetWorld()->OverlapMultiByObjectType(NearbyOverlaps, PartQueryCenter, PartRotation, ObjectTypes,
+					FCollisionShape::MakeBox(PartExtent), QueryParams);
+				for (const FOverlapResult& Overlap : NearbyOverlaps)
+				{
+					AActor* Other = Overlap.GetActor();
+					if (!Other || Other == this || Cast<APallet>(Other) || Cast<AWoodPallet>(Other)) continue;
+					BlockingTraffic = Other;
+					break;
+				}
+				if (BlockingTraffic) break;
+			}
+			AActor* BlockingStaticObstacle = nullptr;
+			bool bEnteringFleetProtectedRegion = false;
+			if (FleetId > 0 && bFleetProtectedRegionActive)
+			{
+				const FBox ProtectedEnvelope = FleetProtectedRegion.ExpandBy(FVector(BodyExtent.X, BodyExtent.Y, BodyExtent.Z));
+				const FVector ProbePoint = GetActorLocation() + TravelDirection * (LookAheadCm + BodyExtent.X);
+				bEnteringFleetProtectedRegion = !ProtectedEnvelope.IsInside(GetActorLocation()) && ProtectedEnvelope.IsInside(ProbePoint);
+			}
+			if (!BlockingTraffic)
+			{
+				const float StaticLookAheadCm = FMath::Max(SafetyStaticClearanceCm,
+					FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStaticClearanceCm);
+				for (const UBoxComponent* Part : SafetyParts)
+				{
+					if (!Part) continue;
+					FHitResult StaticHit;
+					const FVector SweepDelta = TravelDirection * StaticLookAheadCm;
+					FQuat PartRotation = Part->GetComponentQuat();
+					if (DirectionSign < 0.f) PartRotation = FQuat(FVector::UpVector, PI) * PartRotation;
+					if (!GetWorld()->SweepSingleByObjectType(StaticHit, Part->GetComponentLocation(),
+						Part->GetComponentLocation() + SweepDelta, PartRotation, StaticObjectTypes,
+						FCollisionShape::MakeBox(Part->GetScaledBoxExtent()), QueryParams) || !StaticHit.bBlockingHit)
+						continue;
+					if (StaticHit.bStartPenetrating && !IsMovementDeeperIntoInitialOverlap(StaticHit, SweepDelta)) continue;
+					BlockingStaticObstacle = StaticHit.GetActor();
+					break;
+				}
+			}
+
+			if (bEnteringFleetProtectedRegion)
+			{
+				SafetyInterlockStatus = TEXT("D-20 배송 통로 우선권: 순찰 차량 대기");
+				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
+				RequestedSpeedCmPerSec = 0.f;
+			}
+			else if (BlockingTraffic)
+			{
+				SafetyInterlockStatus = FString::Printf(TEXT("통행 양보 정지: %s"), *GetNameSafe(BlockingTraffic));
+				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
+				RequestedSpeedCmPerSec = 0.f;
+			}
+			else if (BlockingStaticObstacle)
+			{
+				SafetyInterlockStatus = FString::Printf(TEXT("정적 장애물 안전 정지: %s"), *GetNameSafe(BlockingStaticObstacle));
+				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
+				RequestedSpeedCmPerSec = 0.f;
+			}
+			else if (SafetyClearPathHoldRemainingSeconds > 0.f)
+			{
+				SafetyInterlockStatus = TEXT("재출발 대기: 경로 비움 확인 중");
+				RequestedSpeedCmPerSec = 0.f;
+			}
+			else
+			{
+				const FVector ProbePoint = GetActorLocation() + TravelDirection * (LookAheadCm + BodyExtent.X);
+				const float FootprintExpansion = FMath::Max(BodyExtent.X, BodyExtent.Y) + SafetyFootprintMarginCm;
+				float ZoneSpeedLimit = TNumericLimits<float>::Max();
+				FString ActiveZoneLabel;
+				for (TActorIterator<AForkliftSafetyZone> It(GetWorld()); It; ++It)
+				{
+					const AForkliftSafetyZone* Zone = *It;
+					if (!Zone) continue;
+					const bool bNearZone = Zone->ContainsPointExpanded(GetActorLocation(), FootprintExpansion) ||
+						Zone->ContainsPointExpanded(ProbePoint, FootprintExpansion);
+					if (!bNearZone) continue;
+					if (Zone->GetZoneType() == EForkliftSafetyZoneType::NoEntry)
+					{
+						SafetyInterlockStatus = FString::Printf(TEXT("진입 금지 구역 정지: %s"), *Zone->GetZoneLabel());
+						RequestedSpeedCmPerSec = 0.f;
+						break;
+					}
+					ZoneSpeedLimit = FMath::Min(ZoneSpeedLimit, Zone->GetMaximumSpeedCmPerSec());
+					ActiveZoneLabel = Zone->GetZoneLabel();
+				}
+				if (RequestedSpeedCmPerSec != 0.f && ZoneSpeedLimit < TNumericLimits<float>::Max())
+				{
+					RequestedSpeedCmPerSec = FMath::Sign(RequestedSpeedCmPerSec) * FMath::Min(FMath::Abs(RequestedSpeedCmPerSec), ZoneSpeedLimit);
+					SafetyInterlockStatus = FString::Printf(TEXT("속도 제한 구역: %s (최대 %.0f cm/s)"), *ActiveZoneLabel, ZoneSpeedLimit);
+				}
+				else if (RequestedSpeedCmPerSec == 0.f && SafetyInterlockStatus.IsEmpty())
+				{
+					SafetyInterlockStatus = TEXT("안전 감시 정상");
+				}
+			}
+		}
+	}
+
+	if (SafetyInterlockStatus != LastLoggedSafetyInterlockStatus)
+	{
+		UE_LOG(LogTemp, Display, TEXT("[FACTORY_SAFETY] %s"), *SafetyInterlockStatus);
+		LastLoggedSafetyInterlockStatus = SafetyInterlockStatus;
+	}
+	if (DeltaSeconds <= 0.f) return 0.f;
+	return RequestedSpeedCmPerSec;
 }
 #if 0 // duplicate input implementation from the pre-navigation merge branch
 void AAutomatedForklift::LogInputInvocation(const TCHAR* InputName, float Value)
@@ -646,7 +892,7 @@ void AAutomatedForklift::LogInputInvocation(const TCHAR* InputName, float Value)
 }
 void AAutomatedForklift::Drive(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual drive input"), false); DriveInput = Value; LogInputInvocation(TEXT("ForkliftMoveForward(W/S)"), Value); }
 void AAutomatedForklift::Steer(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual steering input"), false); SteerInput = Value; }
-void AAutomatedForklift::Lift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual lift input"), false); LiftInput = Value; LogInputInvocation(TEXT("ForkliftLift(E/Q)"), Value); }
+void AAutomatedForklift::Lift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual lift input"), false); if (!FMath::IsNearlyZero(Value)) bTransportHeightAdjusted = false; LiftInput = Value; LogInputInvocation(TEXT("ForkliftLift(E/Q)"), Value); }
 void AAutomatedForklift::Reach(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual reach input"), false); ReachInput = Value; LogInputInvocation(TEXT("ForkliftReach(R/F)"), Value); }
 void AAutomatedForklift::SideShift(float Value) { if (!FMath::IsNearlyZero(Value) && bNavigationActive) StopNavigation(); if (!FMath::IsNearlyZero(Value) && IsAutoPickupMotionActive()) CancelAutoPickup(TEXT("manual side-shift input"), false); SideShiftInput = Value; LogInputInvocation(TEXT("ForkliftSideShift(Z/C)"), Value); }
 
@@ -913,7 +1159,8 @@ void AAutomatedForklift::RecordCollision(const TCHAR* Operation, UPrimitiveCompo
 			*GetNameSafe(SourceComponent ? SourceComponent->GetOwner() : nullptr), SourceComponent ? *SourceComponent->GetComponentLocation().ToString() : TEXT("(none)"), *GetNameSafe(Hit.GetActor()), *GetNameSafe(Hit.GetComponent()),
 			*WorldDelta.GetSafeNormal().ToString(), *Hit.ImpactPoint.ToString(), *Hit.ImpactNormal.ToString(), Hit.bBlockingHit, Hit.bStartPenetrating, Hit.Time);
 	}
-	if (bBlocked && !WorldDelta.IsNearlyZero())
+	const bool bSupportedLoadContact = IsSupportedPallet(Hit.GetActor()) || SourceComponent == ForkBackrestCollision;
+	if (bBlocked && !WorldDelta.IsNearlyZero() && !bSupportedLoadContact)
 	{
 		const FVector ContactNormal = !Hit.ImpactNormal.IsNearlyZero() ? Hit.ImpactNormal.GetSafeNormal() : Hit.Normal.GetSafeNormal();
 		const FVector SweepVelocity = WorldDelta / FMath::Max(.001f, CollisionMeasureDeltaSeconds);
@@ -980,8 +1227,11 @@ bool AAutomatedForklift::SweepForkliftPart(UBoxComponent* Component, const FVect
 {
 	if (!Component || WorldDelta.IsNearlyZero()) return false;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ForkliftPartSweep), false, this);
-	if (CarriedPallet) Params.AddIgnoredActor(CarriedPallet);
-	for (const TWeakObjectPtr<AActor>& Load : SupportedLoadActors) if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
+	// A supported load travels through Chaos contacts with the physical backrest.
+	// Do not treat that same load as a stationary world obstacle on every frame.
+	if (Component == ForkBackrestCollision)
+		for (const TWeakObjectPtr<AActor>& Load : SupportedLoadActors)
+			if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
 	if (ExtraIgnoredActor) Params.AddIgnoredActor(ExtraIgnoredActor);
 	if (!GetWorld()->SweepSingleByChannel(OutHit, Component->GetComponentLocation(), Component->GetComponentLocation() + WorldDelta,
 		Component->GetComponentQuat(), ECC_WorldDynamic, FCollisionShape::MakeBox(Component->GetScaledBoxExtent()), Params) || !OutHit.bBlockingHit) return false;
@@ -994,8 +1244,6 @@ bool AAutomatedForklift::SweepForkliftBody(const FVector& WorldDelta, const TCHA
 {
 	if (!BodyCollision || WorldDelta.IsNearlyZero() || !GetWorld()) return false;
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ForkliftBodySweep), false, this);
-	if (CarriedPallet) Params.AddIgnoredActor(CarriedPallet);
-	for (const TWeakObjectPtr<AActor>& Load : SupportedLoadActors) if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
 	if (!GetWorld()->SweepSingleByChannel(OutHit, BodyCollision->GetComponentLocation(), BodyCollision->GetComponentLocation() + WorldDelta,
 		BodyCollision->GetComponentQuat(), ECC_Pawn, FCollisionShape::MakeBox(BodyCollision->GetScaledBoxExtent()), Params) || !OutHit.bBlockingHit) return false;
 	const bool bBlocked = !OutHit.bStartPenetrating || IsMovementDeeperIntoInitialOverlap(OutHit, WorldDelta);
@@ -1148,7 +1396,7 @@ void AAutomatedForklift::DrawCollisionDebug()
 		const bool bHighlighted = Component == LastBlockingComponent.Get() && GetWorld()->GetTimeSeconds() <= LastCollisionHitExpireTime;
 		DrawDebugBox(GetWorld(), Component->GetComponentLocation(), Component->GetScaledBoxExtent(), Component->GetComponentQuat(), bHighlighted ? FColor::Yellow : FColor::Red, false, 0.f, 0, 1.5f);
 	};
-	DrawBox(BodyCollision); DrawBox(LiftPhysicsBody); DrawBox(ReachPhysicsBody); DrawBox(ForkPhysicsBody); DrawBox(LeftForkCollision); DrawBox(RightForkCollision); DrawBox(LeftSupportLegCollision); DrawBox(RightSupportLegCollision); DrawBox(LeftMastRailCollision); DrawBox(RightMastRailCollision); DrawBox(MastTopCrossbarCollision);
+	DrawBox(ForkBackrestCollision); DrawBox(BodyCollision); DrawBox(LiftPhysicsBody); DrawBox(ReachPhysicsBody); DrawBox(ForkPhysicsBody); DrawBox(LeftForkCollision); DrawBox(RightForkCollision); DrawBox(LeftSupportLegCollision); DrawBox(RightSupportLegCollision); DrawBox(LeftMastRailCollision); DrawBox(RightMastRailCollision); DrawBox(MastTopCrossbarCollision);
 	for (TActorIterator<APallet> It(GetWorld()); It; ++It)
 	{
 		for (UBoxComponent* Shape : It->GetCollisionShapes()) DrawBox(Shape);
@@ -1247,12 +1495,12 @@ void AAutomatedForklift::UpdateSupportedLoadState()
 		Pallet->GetComponents(Shapes);
 		double PalletBottom = TNumericLimits<double>::Max();
 		bool bLeft = false, bRight = false;
-		const auto SupportsFork = [](const FBox& Surface, const FBox& Fork)
+		const auto SupportsFork = [this](const FBox& Surface, const FBox& Fork)
 		{
 			const double Depth = FMath::Min(Surface.Max.X, Fork.Max.X) - FMath::Max(Surface.Min.X, Fork.Min.X);
 			const double Width = FMath::Min(Surface.Max.Y, Fork.Max.Y) - FMath::Max(Surface.Min.Y, Fork.Min.Y);
 			const double Gap = Surface.Min.Z - Fork.Max.Z;
-			return Depth >= 8.0 && Width >= 2.0 && Gap >= -2.0 && Gap <= 3.0;
+			return Depth >= 8.0 && Width >= 2.0 && Gap >= -2.0 && Gap <= PalletSupportContactToleranceCm;
 		};
 		for (const UBoxComponent* Shape : Shapes)
 		{
@@ -1354,10 +1602,8 @@ void AAutomatedForklift::ApplySupportedLoadInertialForces(const FVector& Chassis
 		const float MaximumStaticFrictionAcceleration = ContactFriction * 980.f;
 		if (RequiredFrictionAcceleration > MaximumStaticFrictionAcceleration + 1.f) bSupportedLoadSlipRisk = true;
 
-		// Apply the truck-frame inertial acceleration to the dynamic pallet. Chaos
-		// fork contacts supply the opposing Coulomb friction; once it is exceeded,
-		// the load keeps its own velocity and can slide off or tip on the tines.
-		LoadBody->AddForce(-TotalTruckAcceleration, NAME_None, true);
+		// Pallets are simulated in world space. Chaos contact friction supplies acceleration;
+		// applying a truck-frame inertial force here would double the relative slip.
 	}
 
 	if (bSupportedLoadSlipRisk && GetWorld()->GetTimeSeconds() - LastSupportedLoadSlipLogTime >= .5f)
@@ -1625,19 +1871,22 @@ void AAutomatedForklift::BeginRackDrop(const FBox& Deck)
 	RackDropLoad = SupportedLoadActors[0];
 	RackDropDeck = Deck;
 	RackDropStart = GetActorLocation();
-	RackDropDeadline = GetWorld()->GetTimeSeconds() + 45.f;
+	RackDropDeadline = GetWorld()->GetTimeSeconds() + 150.f;
 	RackDropReleaseLift = -1.f;
 	RackDropSettleSince = -1.f;
 	RackDropPhase = ERackDropPhase::Lift;
+	UE_LOG(LogTemp, Log, TEXT("Rack drop started: shelfZ=%.1f load=%s"), Deck.Max.Z, *GetNameSafe(RackDropLoad.Get()));
 	NavigationStatus = TEXT("선반 하역: 받침면에 맞춰 포크 높이 조절");
 }
 
 void AAutomatedForklift::UpdateRackDrop(float Dt)
 {
-	const auto Finish = [this](const TCHAR* Status)
+	const auto Finish = [this](const TCHAR* Status, bool bSuccess = false)
 	{
 		RackDropPhase = ERackDropPhase::Idle;
 		NavigationStatus = Status;
+		if (TransportCoordinator) TransportCoordinator->FinishJob(bSuccess, Status);
+		UE_LOG(LogTemp, Warning, TEXT("Rack drop finished: %s"), Status);
 	};
 	if (IsAutoPickupMotionActive() || !FMath::IsNearlyZero(DriveInput) || !FMath::IsNearlyZero(SteerInput) ||
 		!FMath::IsNearlyZero(LiftInput) || !FMath::IsNearlyZero(ReachInput) || !FMath::IsNearlyZero(SideShiftInput))
@@ -1721,7 +1970,7 @@ void AAutomatedForklift::UpdateRackDrop(float Dt)
 	}
 	if (RackDropPhase == ERackDropPhase::Insert)
 	{
-		if (Advance > 2.0)
+		if (Advance > .5)
 		{
 			const float Step = FMath::Min(static_cast<float>(Advance), 8.f * Dt);
 			FHitResult Hit;
@@ -1743,6 +1992,7 @@ void AAutomatedForklift::UpdateRackDrop(float Dt)
 			return;
 		}
 		RackDropPhase = ERackDropPhase::Lower;
+		UE_LOG(LogTemp, Log, TEXT("Rack drop lowering: lift=%.1f bottom=%.1f shelf=%.1f"), LiftCm, Bounds.Min.Z, ShelfZ);
 	}
 	if (RackDropPhase == ERackDropPhase::Lower)
 	{
@@ -1754,12 +2004,13 @@ void AAutomatedForklift::UpdateRackDrop(float Dt)
 		}
 		if (Bounds.Min.Z <= ShelfZ + 2.0)
 		{
-			if (RackDropReleaseLift < 0.f) RackDropReleaseLift = LiftCm - 2.5f;
+			if (RackDropReleaseLift < 0.f) RackDropReleaseLift = LiftCm - 3.5f;
 			if (LiftCm <= RackDropReleaseLift + .3f && !IsSupportedPallet(Load))
 			{
 				if (RackDropSettleSince < 0.f) RackDropSettleSince = Now;
 				if (Now - RackDropSettleSince < .5) return;
 				RackDropPhase = ERackDropPhase::Withdraw;
+				UE_LOG(LogTemp, Log, TEXT("Rack drop withdrawing: lift=%.1f reach=%.1f"), LiftCm, ReachCm);
 			}
 			else RackDropSettleSince = -1.f;
 		}
@@ -1786,7 +2037,7 @@ void AAutomatedForklift::UpdateRackDrop(float Dt)
 		RackDropPhase = ERackDropPhase::Stow;
 	}
 	if (LiftCm > 25.f) { LiftInput = -.4f; return; }
-	Finish(TEXT("선반 하역 완료: 팔레트 안착 및 포크 이탈"));
+	Finish(TEXT("선반 하역 완료: 팔레트 안착 및 포크 이탈"), true);
 }
 
 void AAutomatedForklift::UpdateRackHeight(float Dt)
@@ -1812,7 +2063,7 @@ void AAutomatedForklift::UpdateRackHeight(float Dt)
 	}
 	if (GetWorld()->GetTimeSeconds() - RackHeightStarted > (RackHeightStableFrames >= 3 ? 30.f : 8.f))
 	{
-		Finish(RackHeightStableFrames >= 3 ? TEXT("포크 높이 맞춤 시간 초과") : TEXT("선택한 자리의 삽입구를 확인하지 못했습니다"));
+		Finish(RackHeightStableFrames >= 3 ? TEXT("포크 높이 맞춤 시간 초과") : TEXT("RGB-D 인식 실패: 카메라 시야·삽입구를 확인하세요"));
 		return;
 	}
 	if (RackHeightStableFrames < 3)
@@ -3979,7 +4230,7 @@ void AAutomatedForklift::Tick(float Dt)
 	ProcessOpeningVision();
 	UpdateAutoPickup(Dt);
 	const bool bAutoMotion = IsAutoPickupMotionActive();
-	LastAppliedDriveInput = bAutoMotion ? AutoDriveInput : DriveInput;
+		LastAppliedDriveInput = bAutoMotion ? AutoDriveInput : DriveInput;
 	LastAppliedSteerInput = bAutoMotion ? AutoSteerInput : SteerInput;
 	const float Speed = LastAppliedDriveInput >= 0.f ? Motion.ForwardSpeedCmPerSec : Motion.ReverseSpeedCmPerSec;
 	TargetForwardSpeedCmPerSec = LastAppliedDriveInput * Speed;
@@ -3991,7 +4242,7 @@ void AAutomatedForklift::Tick(float Dt)
 	const FVector StartLocation = GetActorLocation(); FHitResult DriveHit;
 	FVector DriveDelta = GetActorForwardVector() * TargetForwardSpeedCmPerSec * Dt;
 	float EarliestPartHit = 1.f;
-	for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get()})
+	for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), ForkBackrestCollision.Get()})
 	{
 		FHitResult PartHit;
 		if (SweepForkliftPart(Part, DriveDelta, TEXT("drive part sweep"), PartHit)) EarliestPartHit = FMath::Min(EarliestPartHit, PartHit.Time);
@@ -4068,6 +4319,25 @@ void AAutomatedForklift::Tick(float Dt)
 		bVisionDebugViewChangedByOInput = false;
 	}
 
+	if (PalletSensorCapture && bCameraPanTiltMount)
+	{
+		FRotator Desired = PalletSensorRelativeRotation;
+		if (RackHeightTarget.IsSet())
+		{
+			const FBox& Deck = RackHeightTarget.GetValue();
+			const FVector Camera = PalletSensorCapture->GetComponentLocation();
+			const FVector Target(Camera.X < Deck.GetCenter().X ? Deck.Min.X : Deck.Max.X,
+				Deck.GetCenter().Y, Deck.Max.Z + 8.f);
+			const FVector LocalDirection = ForkCarriage->GetComponentTransform().InverseTransformVectorNoScale(Target - Camera);
+			Desired = LocalDirection.Rotation();
+			Desired.Pitch = FMath::Clamp(FRotator::NormalizeAxis(Desired.Pitch), -30.f, 75.f);
+			Desired.Yaw = FMath::Clamp(FRotator::NormalizeAxis(Desired.Yaw), -60.f, 60.f);
+			Desired.Roll = 0.f;
+		}
+		PalletSensorCapture->SetRelativeRotation(FMath::RInterpConstantTo(
+			PalletSensorCapture->GetRelativeRotation(), Desired, Dt, CameraMountTurnSpeedDegPerSec));
+	}
+
 	// RGB-D capture is kept separate from the rear-body LiDAR.  Both pallet
 	// captures are requested together before their one vision consumer runs.
 	if ((bPalletSensorCaptureActive || RackHeightTarget.IsSet()) && PalletSensorCapture && PalletSensorDepthCapture)
@@ -4091,15 +4361,6 @@ void AAutomatedForklift::Tick(float Dt)
 			}
 			++SensorFrameId;
 			RgbCaptureId = SensorFrameId;
-			const FRotator OriginalCameraRotation = PalletSensorCapture->GetRelativeRotation();
-			if (RackHeightTarget.IsSet())
-			{
-				const FBox& Deck = RackHeightTarget.GetValue();
-				const FVector Camera = PalletSensorCapture->GetComponentLocation();
-				const FVector Target(Camera.X < Deck.GetCenter().X ? Deck.Min.X : Deck.Max.X,
-					Deck.GetCenter().Y, Deck.Max.Z + 8.f);
-				PalletSensorCapture->SetWorldRotation((Target - Camera).Rotation());
-			}
 			RgbFrameCameraTransform = PalletSensorCapture->GetComponentTransform();
 			PalletSensorDepthCapture->SetWorldTransform(RgbFrameCameraTransform, false, nullptr, ETeleportType::None);
 			DepthCaptureId = SensorFrameId;
@@ -4124,7 +4385,7 @@ void AAutomatedForklift::Tick(float Dt)
 			if (RgbReferenceCapturePendingId == 0) RgbReferenceCapturePendingId = SensorFrameId;
 			PalletSensorCapture->CaptureScene();
 			PalletSensorDepthCapture->CaptureScene();
-			PalletSensorCapture->SetRelativeRotation(OriginalCameraRotation);
+
 			if (bRgbExposureSweepActive || RgbReferenceCapturePendingId > 0)
 			{
 				RgbExposureSweepCaptureFence.BeginFence();
@@ -4169,32 +4430,45 @@ void AAutomatedForklift::Tick(float Dt)
 	}
 
 	const bool bAutoMotion = IsAutoPickupMotionActive();
-	const bool bPickupFineSteering = AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || (AutoPickupState == EAutoPickupState::Detecting && bDetectionBackoutActive);
-	const bool bAutomatedSteering = bAutoMotion || bNavigationActive;
+	const bool bPickupFineSteering = bNavigationPickupHeadingAdjust || AutoPickupState == EAutoPickupState::Approaching || AutoPickupState == EAutoPickupState::Aligning || (AutoPickupState == EAutoPickupState::Detecting && bDetectionBackoutActive);
 	// The restored controller still writes the original command fields.  Prefer
 	// the dedicated automatic channels when present, otherwise consume those
 	// legacy automatic values only while the state machine owns motion.
+	if (TransportCoordinator) TransportCoordinator->ApplyChargingInterlock();
 	LastAppliedDriveInput = bAutoMotion ? (!FMath::IsNearlyZero(AutoDriveInput) ? AutoDriveInput : DriveInput) : DriveInput;
 	LastAppliedSteerInput = bAutoMotion ? (!FMath::IsNearlyZero(AutoSteerInput) ? AutoSteerInput : SteerInput) : SteerInput;
 	LastAppliedLiftInput = bAutoMotion ? (!FMath::IsNearlyZero(AutoLiftInput) ? AutoLiftInput : LiftInput) : LiftInput;
 	LastAppliedReachInput = bAutoMotion ? (!FMath::IsNearlyZero(AutoReachInput) ? AutoReachInput : ReachInput) : ReachInput;
 	LastAppliedSideShiftInput = bAutoMotion ? (!FMath::IsNearlyZero(AutoSideShiftInput) ? AutoSideShiftInput : SideShiftInput) : SideShiftInput;
+	if (bManualEmergencyStopActive)
+		LastAppliedDriveInput = LastAppliedSteerInput = LastAppliedLiftInput = LastAppliedReachInput = LastAppliedSideShiftInput = 0.f;
 	const float Speed = (LastAppliedDriveInput >= 0.f ? Motion.ForwardSpeedCmPerSec : Motion.ReverseSpeedCmPerSec) * CurrentDriveSpeedMultiplier;
-	const float RequestedSpeedCmPerSec = LastAppliedDriveInput * Speed;
+	float RequestedSpeedCmPerSec = LastAppliedDriveInput * Speed;
+	RequestedSpeedCmPerSec = ApplyFactorySafetyInterlocks(RequestedSpeedCmPerSec, Dt);
 	const float PreviousForwardSpeedCmPerSec = CurrentForwardSpeedCmPerSec;
 	const float GripAccelerationLimitCmPerSec2 = FMath::Max(1.f, GroundFrictionCoefficient * 980.f);
+	float LoadGripAccelerationLimitCmPerSec2 = BIG_NUMBER;
+	for (const TWeakObjectPtr<AActor>& WeakLoad : SupportedLoadActors)
+	{
+		const AActor* Load = WeakLoad.Get();
+		float SurfaceFriction = 1.f;
+		if (const APallet* Pallet = Cast<APallet>(Load)) SurfaceFriction = Pallet->GetSurfaceFriction();
+		else if (const AWoodPallet* WoodPallet = Cast<AWoodPallet>(Load)) SurfaceFriction = WoodPallet->GetSurfaceFriction();
+		LoadGripAccelerationLimitCmPerSec2 = FMath::Min(LoadGripAccelerationLimitCmPerSec2,
+			FMath::Max(1.f, .75f * ForkLoadFrictionCoefficient * SurfaceFriction * 980.f));
+	}
 	const bool bDirectionChange = RequestedSpeedCmPerSec * PreviousForwardSpeedCmPerSec < 0.f;
 	const bool bBrakingOrReversing = FMath::Abs(RequestedSpeedCmPerSec) < FMath::Abs(PreviousForwardSpeedCmPerSec) || bDirectionChange;
 	const float IntegrationTargetSpeedCmPerSec = bDirectionChange ? 0.f : RequestedSpeedCmPerSec;
 	const float AccelerationLimitCmPerSec2 = FMath::Min(
 		bBrakingOrReversing ? BrakeDecelerationCmPerSec2 : (bIsLoaded ? LoadedAccelerationCmPerSec2 : UnloadedAccelerationCmPerSec2),
-		GripAccelerationLimitCmPerSec2);
+		FMath::Min(GripAccelerationLimitCmPerSec2, LoadGripAccelerationLimitCmPerSec2));
 	float CandidateSpeedCmPerSec = FMath::FInterpConstantTo(PreviousForwardSpeedCmPerSec, IntegrationTargetSpeedCmPerSec, Dt, AccelerationLimitCmPerSec2);
 	const float LongitudinalAccelerationCmPerSec2 = Dt > SMALL_NUMBER ? (CandidateSpeedCmPerSec - PreviousForwardSpeedCmPerSec) / Dt : 0.f;
 	const float WheelbaseCm = FMath::Max(1.f, Dimensions.WheelbaseCm);
 	const float MaxSteerAngleRad = FMath::Atan(WheelbaseCm / FMath::Max(1.f, Motion.AutoFrontTurningRadiusCm));
 	const float CandidateSteerAngleRad = LastAppliedSteerInput * MaxSteerAngleRad;
-	float CandidateYawRateRadPerSec = bAutomatedSteering ? FMath::DegreesToRadians(LastAppliedSteerInput * Motion.SteeringRateDegPerSec) : CandidateSpeedCmPerSec / WheelbaseCm * FMath::Tan(CandidateSteerAngleRad);
+	float CandidateYawRateRadPerSec = bPickupFineSteering ? FMath::DegreesToRadians(LastAppliedSteerInput * Motion.SteeringRateDegPerSec) : CandidateSpeedCmPerSec / WheelbaseCm * FMath::Tan(CandidateSteerAngleRad);
 	if (bPickupFineSteering) CandidateYawRateRadPerSec = FMath::Clamp(CandidateYawRateRadPerSec, -FMath::DegreesToRadians(AutoPrecisionYawRateDegPerSec), FMath::DegreesToRadians(AutoPrecisionYawRateDegPerSec));
 	const float MaxYawRateRadPerSec = FMath::DegreesToRadians(Motion.SteeringRateDegPerSec);
 	CandidateYawRateRadPerSec = FMath::Clamp(CandidateYawRateRadPerSec, -MaxYawRateRadPerSec, MaxYawRateRadPerSec);
@@ -4212,14 +4486,13 @@ void AAutomatedForklift::Tick(float Dt)
 	if (bOutsideSupportPolygon) LastAppliedSteerInput = 0.f;
 	TargetForwardSpeedCmPerSec = (bDirectionChange || bOutsideSupportPolygon) ? 0.f : RequestedSpeedCmPerSec * StabilityMultiplier;
 	const float FinalAccelerationLimit = bOutsideSupportPolygon ? FMath::Min(BrakeDecelerationCmPerSec2, GripAccelerationLimitCmPerSec2) : AccelerationLimitCmPerSec2;
-	const bool bPrecisionMotion = bAutomatedSteering || bRackDropTick || TransportPhase != ETransportPhase::None;
-	CurrentForwardSpeedCmPerSec = bPrecisionMotion && FMath::Abs(TargetForwardSpeedCmPerSec) <= FMath::Abs(PreviousForwardSpeedCmPerSec) ? TargetForwardSpeedCmPerSec : FMath::FInterpConstantTo(PreviousForwardSpeedCmPerSec, TargetForwardSpeedCmPerSec, Dt, FinalAccelerationLimit);
+	CurrentForwardSpeedCmPerSec = FMath::FInterpConstantTo(PreviousForwardSpeedCmPerSec, TargetForwardSpeedCmPerSec, Dt, FinalAccelerationLimit);
 
 	const FVector StartLocation = GetActorLocation();
 	FHitResult DriveHit;
 	FVector DriveDelta = GetActorForwardVector() * CurrentForwardSpeedCmPerSec * Dt;
 	float EarliestPartHit = 1.f;
-	for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get()})
+	for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), ForkBackrestCollision.Get()})
 	{
 		FHitResult PartHit;
 		if (SweepForkliftPart(Part, DriveDelta, TEXT("drive part sweep"), PartHit)) EarliestPartHit = FMath::Min(EarliestPartHit, PartHit.Time);
@@ -4244,7 +4517,7 @@ void AAutomatedForklift::Tick(float Dt)
 	bWasDriving = bIsDriving;
 	const float ActualSteerAngleRad = LastAppliedSteerInput * MaxSteerAngleRad;
 	const float PreviousYawRateDegPerSec = CurrentYawRateDegPerSec;
-	float TargetYawRateDegPerSec = bAutomatedSteering ? LastAppliedSteerInput * Motion.SteeringRateDegPerSec : FMath::RadiansToDegrees(CurrentForwardSpeedCmPerSec / WheelbaseCm * FMath::Tan(ActualSteerAngleRad));
+	float TargetYawRateDegPerSec = bPickupFineSteering ? LastAppliedSteerInput * Motion.SteeringRateDegPerSec : FMath::RadiansToDegrees(CurrentForwardSpeedCmPerSec / WheelbaseCm * FMath::Tan(ActualSteerAngleRad));
 	TargetYawRateDegPerSec = FMath::Clamp(TargetYawRateDegPerSec, -Motion.SteeringRateDegPerSec, Motion.SteeringRateDegPerSec);
 	if (bPickupFineSteering)
 	{
@@ -4254,7 +4527,7 @@ void AAutomatedForklift::Tick(float Dt)
 		CurrentYawRateDegPerSec = FMath::IsNearlyZero(TargetYawRateDegPerSec) ? 0.f : FMath::FInterpConstantTo(CurrentYawRateDegPerSec, TargetYawRateDegPerSec, Dt, AutoPrecisionYawAccelerationDegPerSec2);
 		CurrentYawRateDegPerSec = FMath::Clamp(CurrentYawRateDegPerSec, -AutoPrecisionYawRateDegPerSec, AutoPrecisionYawRateDegPerSec);
 	}
-	else CurrentYawRateDegPerSec = bAutomatedSteering || bRackDropTick ? TargetYawRateDegPerSec : FMath::FInterpConstantTo(CurrentYawRateDegPerSec, TargetYawRateDegPerSec, Dt, SteeringAccelerationDegPerSec2);
+	else CurrentYawRateDegPerSec = FMath::FInterpConstantTo(CurrentYawRateDegPerSec, TargetYawRateDegPerSec, Dt, SteeringAccelerationDegPerSec2);
 	const float YawDelta = bPickupFineSteering ? FMath::Clamp(CurrentYawRateDegPerSec * Dt, -.2f, .2f) : CurrentYawRateDegPerSec * Dt;
 	if (bPickupFineSteering && Dt > SMALL_NUMBER) CurrentYawRateDegPerSec = YawDelta / Dt;
 	LastAutoYawDeltaDeg = bAutoMotion ? YawDelta : 0.f;

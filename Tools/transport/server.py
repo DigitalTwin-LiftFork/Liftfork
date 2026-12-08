@@ -1,0 +1,290 @@
+"""Local warehouse transport coordinator. Standard library only."""
+import argparse
+import json
+import math
+import sqlite3
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from threading import RLock
+
+TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
+ACTIVE = {"assigned", "moving", "unloading", "withdrawing"}
+STAGES = ACTIVE | TERMINAL
+
+
+class Coordinator:
+    def __init__(self, database):
+        self.db = sqlite3.connect(database, check_same_thread=False)
+        self.db.row_factory = sqlite3.Row
+        self.db.executescript("""
+        CREATE TABLE IF NOT EXISTS jobs(
+          id TEXT PRIMARY KEY, pallet TEXT NOT NULL, destination TEXT NOT NULL,
+          status TEXT NOT NULL, session TEXT, message TEXT NOT NULL DEFAULT '',
+          cancel_requested INTEGER NOT NULL DEFAULT 0, created REAL NOT NULL, updated REAL NOT NULL);
+        """)
+        self.db.execute("""CREATE TABLE IF NOT EXISTS receipts(
+          id TEXT PRIMARY KEY, pallet TEXT NOT NULL UNIQUE, item TEXT NOT NULL, mass REAL NOT NULL,
+          bay TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', created REAL NOT NULL)""")
+        self.db.execute("UPDATE receipts SET status='interrupted',message='서버 재시작: 생성 여부를 현장에서 확인하세요' WHERE status='pending'")
+        for table in ('jobs', 'receipts'):
+            if 'archived' not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
+                self.db.execute(f'ALTER TABLE {table} ADD COLUMN archived INTEGER NOT NULL DEFAULT 0')
+        # A restarted server never silently re-dispatches a previously assigned job.
+        self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
+                        "WHERE status IN ('assigned','moving','unloading','withdrawing')", (time.time(),))
+        self.db.commit()
+        self.snapshot = {}
+        self.seen = 0.0
+        self.session = None
+        self.charging_command = None
+        self.battery_test_command = None
+        self.lock = RLock()
+
+    def rows(self):
+        return [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE archived=0 ORDER BY created DESC")]
+
+    def online(self):
+        return bool(self.snapshot) and time.time() - self.seen < 5
+
+    def state(self):
+        with self.lock:
+            jobs = self.rows()
+            slots = [dict(slot) for slot in self.snapshot.get("slots", [])]
+            for slot in slots:
+                job = next((j for j in jobs if j["destination"] == slot["id"] and j["status"] not in TERMINAL), None)
+                slot["reserved_by"] = job["id"] if job else None
+            return {"online": self.online(), "snapshot": self.snapshot, "slots": slots, "jobs": jobs, "battery_test_pending": self.battery_test_command is not None, "receipts": [dict(row) for row in self.db.execute("SELECT * FROM receipts WHERE archived=0 ORDER BY created DESC")]}
+
+    def create(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("시뮬레이션 연결을 먼저 확인하세요")
+            pallet = str(data.get("pallet", ""))
+            destination = str(data.get("destination", ""))
+            if not any(p["id"] == pallet for p in self.snapshot.get("pallets", [])):
+                raise ValueError("팔레트 번호를 확인하세요")
+            slot = next((s for s in self.snapshot.get("slots", []) if s["id"] == destination), None)
+            if slot is None or slot.get("occupied") or slot.get("blocked") or slot.get("kind") == "inbound":
+                raise ValueError("연결된 빈 선반 또는 출고 자리를 선택하세요")
+            jobs = self.rows()
+            if any(j["status"] not in TERMINAL and
+                   (j["destination"] == destination or j["pallet"] == pallet) for j in jobs):
+                raise ValueError("해당 팔레트 또는 선반에 진행 중인 작업이 있습니다")
+            job_id = uuid.uuid4().hex[:12]
+            now = time.time()
+            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated) VALUES(?,?,?,'queued',?,?)",
+                            (job_id, pallet, destination, now, now))
+            self.db.commit()
+            return {"id": job_id}
+
+    def inbound(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("Factory 플레이 연결을 먼저 확인하세요")
+            item = str(data.get("item", "")).strip()
+            mass = data.get("mass_kg")
+            if not item or len(item) > 80:
+                raise ValueError("품목명을 1~80자로 입력하세요")
+            if isinstance(mass, bool) or not isinstance(mass, (int, float)) or not math.isfinite(mass) or not 1 <= mass <= 1000:
+                raise ValueError("상자 무게는 1~1000kg으로 입력하세요 (팔레트 자체 무게 별도)")
+            pending = {row['bay'] for row in self.db.execute("SELECT bay FROM receipts WHERE status='pending'")}
+            bay = next((slot for slot in self.snapshot.get('slots', []) if slot.get('kind') == 'inbound'
+                        and not slot.get('occupied') and not slot.get('blocked') and slot['id'] not in pending), None)
+            if not bay:
+                raise ValueError("입고장에 빈 자리가 없습니다. 기존 팔레트나 지게차를 이동하세요")
+            key = uuid.uuid4().hex
+            pallet = 'IN-' + key[:10].upper()
+            self.db.execute("INSERT INTO receipts(id,pallet,item,mass,bay,session,status,created) VALUES(?,?,?,?,?,?,'pending',?)",
+                            (key, pallet, item, mass, bay['id'], self.session, time.time()))
+            self.db.commit()
+            return {'id': key, 'pallet': pallet, 'bay': bay['id']}
+
+    def cancel(self, job_id):
+        with self.lock:
+            row = self.db.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if row is None or row["status"] in TERMINAL:
+                raise ValueError("취소 가능한 작업이 없습니다")
+            if row["status"] == "queued":
+                self.db.execute("UPDATE jobs SET status='cancelled', updated=? WHERE id=?", (time.time(), job_id))
+            else:
+                self.db.execute("UPDATE jobs SET cancel_requested=1, updated=? WHERE id=?", (time.time(), job_id))
+            self.db.commit()
+            return {"ok": True}
+
+    def archive(self, data):
+        """Remove finished records from the monitor, retaining the audit rows and live cargo."""
+        with self.lock:
+            kind = data.get('kind')
+            if kind not in {'jobs', 'receipts'}:
+                raise ValueError('정리할 목록을 확인하세요')
+            record_id = data.get('id')
+            if record_id is not None and (not isinstance(record_id, str) or not record_id):
+                raise ValueError('목록 번호를 확인하세요')
+            candidates = list(self.db.execute(f'SELECT * FROM {kind} WHERE archived=0' + (' AND id=?' if record_id else ''), (record_id,) if record_id else ()))
+            active_pallets = {row['pallet'] for row in self.db.execute("SELECT pallet FROM jobs WHERE status NOT IN ('completed','failed','cancelled','interrupted')")}
+            eligible = [row['id'] for row in candidates if (row['status'] in TERMINAL if kind == 'jobs' else row['status'] != 'pending' and row['pallet'] not in active_pallets)]
+            if record_id and not eligible:
+                raise ValueError('진행 중이거나 생성 대기 중인 기록은 먼저 취소·완료한 뒤 삭제하세요')
+            self.db.executemany(f'UPDATE {kind} SET archived=1 WHERE id=?', ((key,) for key in eligible))
+            self.db.commit()
+            return {'ok': True, 'removed': len(eligible)}
+
+    def charging(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("Factory 연결을 먼저 확인하세요")
+            action = data.get("action")
+            if action not in {"request", "cancel"}:
+                raise ValueError("충전 명령을 확인하세요")
+            self.charging_command = {"id": uuid.uuid4().hex, "action": action}
+            return {"ok": True, "id": self.charging_command["id"]}
+
+    def battery_test(self, data):
+        with self.lock:
+            if not self.online():
+                raise ValueError("Factory 연결을 먼저 확인하세요")
+            percent = data.get("percent")
+            if isinstance(percent, bool) or not isinstance(percent, (float, int)) or not math.isfinite(percent) or not 0 <= percent <= 100:
+                raise ValueError("테스트 잔량은 0~100 사이 숫자로 입력하세요")
+            battery = self.snapshot.get("battery", {})
+            if "percent" not in battery:
+                raise ValueError("배터리 상태를 먼저 연결하세요")
+            if battery.get("state") in {"connecting", "charging", "disconnecting"} or battery.get("contacts_connected"):
+                raise ValueError("충전을 취소하고 접점이 해제된 뒤 테스트하세요")
+            if self.battery_test_command:
+                raise ValueError("이전 잔량 변경이 반영되는 중입니다")
+            self.battery_test_command = {"id": uuid.uuid4().hex, "percent": float(percent)}
+            return {"ok": True, "id": self.battery_test_command["id"]}
+
+    def sync(self, data):
+        with self.lock:
+            session = str(data.get("session", ""))
+            if not session:
+                raise ValueError("session is required")
+            if self.session and session != self.session and self.online():
+                raise ValueError("이미 연결된 지게차 세션이 있습니다")
+            if session != self.session:
+                self.db.execute("UPDATE jobs SET status='interrupted', message='시뮬레이션 재시작 후 현장 확인 필요', updated=? "
+                                "WHERE status IN ('assigned','moving','unloading','withdrawing') AND session<>?",
+                                (time.time(), session))
+            if self.session and session != self.session:
+                self.charging_command = None
+                self.battery_test_command = None
+            self.db.execute("UPDATE receipts SET status='interrupted',message='플레이 재시작: 이전 생성 명령 중단' WHERE status='pending' AND session<>?", (session,))
+            self.session = session
+            inbound_ack = data.get('inbound_ack')
+            if isinstance(inbound_ack, dict) and inbound_ack.get('status') in {'spawned', 'failed'}:
+                receipt = self.db.execute("SELECT * FROM receipts WHERE id=? AND session=? AND status='pending'", (inbound_ack.get('id'), session)).fetchone()
+                if receipt:
+                    verified = any(p.get('id') == receipt['pallet'] for p in data.get('pallets', []))
+                    status = 'spawned' if inbound_ack['status'] == 'spawned' and verified else 'failed'
+                    self.db.execute("UPDATE receipts SET status=?,message=? WHERE id=?", (status, str(inbound_ack.get('message', ''))[:500], receipt['id']))
+            if self.charging_command and data.get("charge_ack") == self.charging_command["id"]:
+                self.charging_command = None
+            if self.battery_test_command and data.get("battery_test_ack") == self.battery_test_command["id"]:
+                self.battery_test_command = None
+            self.snapshot = data
+            self.seen = time.time()
+            report = data.get("report")
+            if report:
+                row = self.db.execute("SELECT * FROM jobs WHERE id=? AND session=?",
+                                      (report.get("id"), session)).fetchone()
+                status = report.get("status")
+                if row and row["status"] not in TERMINAL and status in STAGES:
+                    if status == "completed":
+                        slot = next((s for s in data.get("slots", []) if s["id"] == row["destination"]), None)
+                        if not slot or slot.get("pallet") != row["pallet"] or data.get("loaded"):
+                            status = "failed"
+                            report = dict(report, message="하역 완료 보고와 실제 선반 위치가 일치하지 않습니다")
+                    self.db.execute("UPDATE jobs SET status=?,message=?,updated=? WHERE id=?",
+                                    (status, str(report.get("message", ""))[:500], self.seen, row["id"]))
+            current = self.db.execute("SELECT * FROM jobs WHERE session=? AND status IN "
+                                      "('assigned','moving','unloading','withdrawing') LIMIT 1", (session,)).fetchone()
+            battery = data.get("battery", {})
+            battery_available = battery.get("percent", 100) > battery.get("low_threshold", 20) and battery.get("state") not in {"waiting", "returning", "connecting", "charging", "disconnecting"}
+            if current is None and data.get("ready") and battery_available and not report and not self.charging_command and not self.battery_test_command:
+                for row in self.db.execute("SELECT * FROM jobs WHERE status='queued' ORDER BY created"):
+                    if row["pallet"] != data.get("loaded"):
+                        continue
+                    slot = next((s for s in data.get("slots", []) if s["id"] == row["destination"]), None)
+                    if slot and not slot.get("occupied"):
+                        self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=? WHERE id=?",
+                                        (session, self.seen, row["id"]))
+                        current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+                        break
+            self.db.commit()
+            receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
+            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command}
+
+
+class Handler(BaseHTTPRequestHandler):
+    def reply(self, status, data, content_type="application/json; charset=utf-8"):
+        body = json.dumps(data, ensure_ascii=False).encode() if content_type.startswith("application/json") else data
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def do_GET(self):
+        if self.path == "/":
+            self.reply(200, Path(__file__).with_name("index.html").read_bytes(), "text/html; charset=utf-8")
+        elif self.path == "/api/health":
+            self.reply(200, {"service": "LiftforkTransport", "project_root": str(Path(__file__).resolve().parents[2])})
+        elif self.path == "/api/state":
+            self.reply(200, self.server.coordinator.state())
+        else:
+            self.reply(404, {"error": "not found"})
+
+    def do_POST(self):
+        try:
+            size = int(self.headers.get("Content-Length", "0"))
+            if size <= 0 or size > 2_000_000:
+                raise ValueError("invalid body size")
+            data = json.loads(self.rfile.read(size))
+            if not isinstance(data, dict):
+                raise ValueError("invalid body")
+            if self.path == "/api/sync":
+                result = self.server.coordinator.sync(data)
+            elif self.path == "/api/battery-test":
+                result = self.server.coordinator.battery_test(data)
+            elif self.path == "/api/charging":
+                result = self.server.coordinator.charging(data)
+            elif self.path == "/api/inbound":
+                result = self.server.coordinator.inbound(data)
+            elif self.path == "/api/history":
+                result = self.server.coordinator.archive(data)
+            elif self.path == "/api/jobs":
+                result = self.server.coordinator.create(data)
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):
+                result = self.server.coordinator.cancel(self.path.split("/")[3])
+            else:
+                self.reply(404, {"error": "not found"})
+                return
+            self.reply(200, result)
+        except (ValueError, KeyError, TypeError) as error:
+            self.reply(400, {"error": str(error)})
+
+    def log_message(self, *_):
+        pass
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument("--database", default=str(Path(__file__).parents[2] / "Saved" / "transport.sqlite"))
+    args = parser.parse_args()
+    Path(args.database).parent.mkdir(parents=True, exist_ok=True)
+    httpd = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    httpd.coordinator = Coordinator(args.database)
+    print(f"운반 작업 화면 http://127.0.0.1:{args.port}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        httpd.server_close()
+

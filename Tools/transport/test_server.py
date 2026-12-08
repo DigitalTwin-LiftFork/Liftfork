@@ -1,0 +1,270 @@
+import copy
+import tempfile
+import time
+import unittest
+from pathlib import Path
+from server import Coordinator
+
+
+class TransportTests(unittest.TestCase):
+    def setUp(self):
+        self.c = Coordinator(':memory:')
+        self.data = dict(session='truck1', ready=False, loaded='',
+                         pallets=[dict(id='P-001'), dict(id='P-002')],
+                         slots=[dict(id='D-20', occupied=False, pallet=''),
+                                dict(id='A-01', occupied=False, pallet='')])
+        self.c.sync(copy.deepcopy(self.data))
+
+    def tearDown(self):
+        self.c.db.close()
+
+    def job(self):
+        return self.c.create(dict(pallet='P-001', destination='D-20'))['id']
+
+    def assign(self):
+        job = self.job()
+        self.data.update(ready=True, loaded='P-001')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['job']['id'], job)
+        return job
+
+    def test_duplicate_pallet_and_destination(self):
+        self.job()
+        for payload in [dict(pallet='P-001', destination='A-01'),
+                        dict(pallet='P-002', destination='D-20')]:
+            with self.assertRaises(ValueError):
+                self.c.create(payload)
+
+    def test_dispatch_requires_correct_load(self):
+        self.job()
+        self.data.update(ready=True, loaded='P-002')
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+
+    def test_occupied_destination(self):
+        self.data['slots'][0]['occupied'] = True
+        self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError):
+            self.job()
+
+    def test_verified_completion(self):
+        job = self.assign()
+        self.data.update(ready=False, loaded='', report=dict(id=job, status='completed'))
+        self.data['slots'][0].update(occupied=True, pallet='P-001')
+        result = self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(result['ack'], job)
+        self.assertEqual(self.c.rows()[0]['status'], 'completed')
+
+    def test_false_completion_rejected(self):
+        job = self.assign()
+        self.data['report'] = dict(id=job, status='completed')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'], 'failed')
+
+    def test_active_cancel_keeps_reservation_until_ack(self):
+        job = self.assign()
+        self.c.cancel(job)
+        self.assertEqual(self.c.state()['slots'][0]['reserved_by'], job)
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['job']['cancel_requested'], 1)
+        self.data['report'] = dict(id=job, status='cancelled')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertIsNone(self.c.state()['slots'][0]['reserved_by'])
+
+    def test_offline_blocks_creation(self):
+        self.c.seen = time.time() - 6
+        with self.assertRaises(ValueError):
+            self.job()
+
+    def test_second_live_session_rejected(self):
+        self.data['session'] = 'truck2'
+        with self.assertRaises(ValueError):
+            self.c.sync(copy.deepcopy(self.data))
+
+    def test_charge_command_ack_and_delivery(self):
+        command = self.c.charging(dict(action='request'))
+        result = self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(result['charging_command']['id'], command['id'])
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['charging_command']['id'], command['id'])
+        self.data['charge_ack'] = command['id']
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['charging_command'])
+
+    def test_pending_charge_blocks_dispatch(self):
+        self.job()
+        self.c.charging(dict(action='request'))
+        self.data.update(ready=True, loaded='P-001')
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+
+    def test_low_battery_blocks_dispatch(self):
+        self.job()
+        self.data.update(ready=True, loaded='P-001', battery=dict(percent=19,low_threshold=20,state='idle'))
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+
+    def test_charge_cancel_and_validation(self):
+        self.c.charging(dict(action='request'))
+        self.c.charging(dict(action='cancel'))
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['charging_command']['action'], 'cancel')
+        with self.assertRaises(ValueError): self.c.charging(dict(action='drive'))
+        self.c.seen=time.time()-6
+        with self.assertRaises(ValueError): self.c.charging(dict(action='request'))
+
+    def test_contact_transition_states_block_dispatch(self):
+        self.job()
+        for phase in ['connecting','charging','disconnecting']:
+            self.data.update(ready=True,loaded='P-001',battery=dict(percent=80,low_threshold=20,state=phase))
+            self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+    def battery_snapshot(self):
+        self.data['battery'] = dict(percent=80,state='idle',test_adjustment_allowed=True)
+        self.c.sync(copy.deepcopy(self.data))
+
+    def test_battery_test_command_ack(self):
+        self.battery_snapshot()
+        command=self.c.battery_test(dict(percent=19))
+        for _ in range(2):
+            result=self.c.sync(copy.deepcopy(self.data))
+            self.assertEqual(result['battery_test_command']['id'],command['id'])
+            self.assertEqual(result['battery_test_command']['percent'],19)
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=18))
+        self.data['battery_test_ack']=command['id']
+        self.data['battery']['percent']=19
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
+        self.assertFalse(self.c.state()['battery_test_pending'])
+
+    def test_battery_test_rejects_invalid_values(self):
+        self.battery_snapshot()
+        for value in [None,True,'19',-1,101,float('nan'),float('inf')]:
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError): self.c.battery_test(dict(percent=value))
+
+    def test_battery_test_accepts_full_range_and_increases(self):
+        self.battery_snapshot()
+        for percent in [0, 19, 81, 100]:
+            command=self.c.battery_test(dict(percent=percent))
+            self.assertEqual(self.c.sync(copy.deepcopy(self.data))['battery_test_command']['percent'],percent)
+            self.data['battery_test_ack']=command['id']
+            self.c.sync(copy.deepcopy(self.data))
+
+    def test_archive_jobs_keeps_active_and_audit_rows(self):
+        job=self.job()
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='jobs',id=job))
+        self.assertEqual(self.c.archive(dict(kind='jobs'))['removed'],0)
+        self.c.cancel(job)
+        self.assertEqual(self.c.archive(dict(kind='jobs',id=job))['removed'],1)
+        self.assertEqual(self.c.state()['jobs'],[])
+        self.assertEqual(self.c.db.execute('SELECT status FROM jobs WHERE id=?',(job,)).fetchone()[0],'cancelled')
+        self.assertEqual(self.c.archive(dict(kind='jobs'))['removed'],0)
+
+    def test_archive_receipts_does_not_remove_cargo_or_pending(self):
+        self.floor_data(); receipt=self.c.inbound(dict(item='상자',mass_kg=150))
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
+        self.data['pallets'].append(dict(id=receipt['pallet']))
+        self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
+        self.c.sync(copy.deepcopy(self.data))
+        job=self.c.create(dict(pallet=receipt['pallet'],destination='A-01'))['id']
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
+        self.c.cancel(job)
+        self.assertEqual(self.c.archive(dict(kind='receipts'))['removed'],1)
+        self.assertEqual(self.c.state()['receipts'],[])
+        self.assertTrue(any(p['id']==receipt['pallet'] for p in self.c.state()['snapshot']['pallets']))
+        with self.assertRaises(ValueError): self.c.archive(dict(kind='unknown'))
+
+    def test_battery_test_rejects_connected_charger(self):
+        self.battery_snapshot()
+        for phase in ['connecting','charging','disconnecting']:
+            self.data['battery']['state']=phase
+            self.c.sync(copy.deepcopy(self.data))
+            with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+        self.data['battery'].update(state='idle',contacts_connected=True)
+        self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+
+    def test_battery_test_requires_live_telemetry(self):
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+        self.battery_snapshot()
+        self.c.seen=time.time()-6
+        with self.assertRaises(ValueError): self.c.battery_test(dict(percent=19))
+
+    def test_pending_battery_test_blocks_dispatch(self):
+        self.battery_snapshot()
+        self.job()
+        self.c.battery_test(dict(percent=19))
+        self.data.update(ready=True,loaded='P-001')
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
+
+    def test_battery_test_not_replayed_into_new_session(self):
+        self.battery_snapshot()
+        self.c.battery_test(dict(percent=19))
+        self.c.seen=time.time()-6
+        self.data['session']='truck2'
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['battery_test_command'])
+
+    def floor_data(self):
+        self.data['slots'] += [dict(id='INBOUND-01',kind='inbound',occupied=False,pallet='',blocked=False),
+                               dict(id='INBOUND-02',kind='inbound',occupied=False,pallet='',blocked=False),
+                               dict(id='OUTBOUND-01',kind='outbound',occupied=False,pallet='',blocked=False)]
+        self.c.sync(copy.deepcopy(self.data))
+
+    def test_inbound_capacity_ack_and_no_replay(self):
+        self.floor_data()
+        first=self.c.inbound(dict(item='부품',mass_kg=150))
+        second=self.c.inbound(dict(item='완제품',mass_kg=100))
+        self.assertNotEqual(first['bay'],second['bay'])
+        with self.assertRaises(ValueError): self.c.inbound(dict(item='초과',mass_kg=150))
+        command=self.c.sync(copy.deepcopy(self.data))['inbound_command']
+        self.assertEqual(command['id'],first['id'])
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],first['id'])
+        self.data['pallets'].append(dict(id=first['pallet']))
+        self.data['inbound_ack']=dict(id=first['id'],status='spawned',message='생성 완료')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+        self.assertEqual(next(x for x in self.c.state()['receipts'] if x['id']==first['id'])['status'],'spawned')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
+
+    def test_inbound_validation_and_false_spawn(self):
+        self.floor_data()
+        for mass in [-1,0,1001,True,float('nan')]:
+            with self.assertRaises(ValueError): self.c.inbound(dict(item='화물',mass_kg=mass))
+        with self.assertRaises(ValueError): self.c.inbound(dict(item='',mass_kg=150))
+        receipt=self.c.inbound(dict(item='화물',mass_kg=150))
+        self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.state()['receipts'][0]['status'],'failed')
+
+    def test_inbound_session_restart_interrupts(self):
+        self.floor_data(); self.c.inbound(dict(item='화물',mass_kg=150))
+        self.c.seen=time.time()-6; self.data['session']='new'
+        self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['inbound_command'])
+        self.assertEqual(self.c.state()['receipts'][0]['status'],'interrupted')
+
+    def test_outbound_reservation_dispatch_and_completion(self):
+        self.floor_data()
+        job=self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))['id']
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='OUTBOUND-01'))
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-002',destination='INBOUND-01'))
+        self.data.update(loaded='P-001',ready=True)
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['job']['id'],job)
+        self.data.update(loaded='',ready=False,report=dict(id=job,status='completed'))
+        self.data['slots'][-1].update(occupied=True,pallet='P-001')
+        self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'],'completed')
+
+    def test_outbound_blocked_and_false_completion(self):
+        self.floor_data();self.data['slots'][-1]['blocked']=True;self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))
+        self.data['slots'][-1]['blocked']=False;self.c.sync(copy.deepcopy(self.data))
+        job=self.c.create(dict(pallet='P-001',destination='OUTBOUND-01'))['id']
+        self.data.update(loaded='P-001',ready=True);self.c.sync(copy.deepcopy(self.data))
+        self.data.update(loaded='',ready=False,report=dict(id=job,status='completed'));self.c.sync(copy.deepcopy(self.data))
+        self.assertEqual(self.c.rows()[0]['status'],'failed')
+
+    def test_restart_interrupts_active(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory)/'jobs.sqlite')
+            first = Coordinator(path)
+            first.sync(copy.deepcopy(self.data))
+            first.create(dict(pallet='P-001', destination='D-20'))
+            first.sync(dict(self.data, loaded='P-001', ready=True))
+            first.db.close()
+            second = Coordinator(path)
+            self.assertEqual(second.rows()[0]['status'], 'interrupted')
+            second.db.close()
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)

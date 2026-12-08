@@ -1,6 +1,8 @@
 #include "Forklift/ForkliftSensorHUD.h"
 
 #include "Forklift/AutomatedForklift.h"
+#include "Forklift/ForkliftTransportComponent.h"
+#include "Engine/Engine.h"
 #include "Forklift/ForkliftSlamComponent.h"
 #include "Forklift/ForkliftNavigationSensorComponent.h"
 #include "Forklift/ForkliftPlayerController.h"
@@ -19,41 +21,61 @@ void AForkliftSensorHUD::DrawHUD()
 	AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(PlayerOwner->GetPawn());
 	if (!IsValid(Forklift)) return;
 
-	// C++-only Chaos/load telemetry.  This panel deliberately does not depend
+	const bool bShowDiagnostics = Forklift->IsStatusHudVisible();
+	const auto DrawBatteryPanel = [this, Forklift]()
+	{
+		const UForkliftTransportComponent* Battery = Forklift->TransportCoordinator;
+		if (!Battery) return;
+		const float Percent = FMath::Clamp(Battery->GetBatteryPercent(), 0.f, 100.f);
+		const FLinearColor Color = Percent <= Battery->LowBatteryPercent ? FLinearColor(1.f,.25f,.15f) : FLinearColor(.2f,.8f,1.f);
+		const FBox2D Panel = UForkliftTransportComponent::BatteryPanelRect(Canvas->SizeX);
+		const float X = Panel.Min.X, Y = Panel.Min.Y, Width = Panel.GetSize().X;
+		DrawRect(FLinearColor(.015f,.025f,.04f,.94f), X, Y, Width, Panel.GetSize().Y);
+		DrawText(FString::Printf(TEXT("배터리 %.1f%%"), Percent), Color, X + 10.f, Y + 6.f, nullptr, .82f);
+		DrawRect(FLinearColor(.16f,.2f,.25f), X + 10.f, Y + 29.f, Width - 20.f, 8.f);
+		DrawRect(Color, X + 10.f, Y + 29.f, (Width - 20.f) * Percent / 100.f, 8.f);
+	};
+    // C++-only Chaos/load telemetry.  This panel deliberately does not depend
 	// on a Widget Blueprint, so it remains available after map or UI merges.
 	const float PhysicsPanelWidth = 310.f;
 	const float PhysicsPanelX = Canvas->SizeX - PhysicsPanelWidth - 18.f;
 	const float PhysicsPanelY = 18.f;
-	if (Forklift->IsStatusHudVisible())
+	if (bShowDiagnostics)
 	{
-		DrawRect(FLinearColor(.015f, .025f, .04f, .92f), PhysicsPanelX, PhysicsPanelY, PhysicsPanelWidth, 128.f);
-		DrawText(TEXT("하중 / Chaos 물리 상태"), FLinearColor(0.f, .85f, 1.f), PhysicsPanelX + 10.f, PhysicsPanelY + 8.f, nullptr, .82f);
-		DrawText(FString::Printf(TEXT("지지 하중: %.0f kg  |  속도: %.0f%%"), Forklift->GetSupportedLoadKg(), Forklift->GetCurrentDriveSpeedMultiplier() * 100.f), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 34.f, nullptr, .66f);
-		DrawText(FString::Printf(TEXT("표면 마찰: %.2f  |  충돌: %s"), Forklift->GetActiveLoadFriction(), *Forklift->GetActiveLoadCollisionStatus()), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 54.f, nullptr, .60f);
-		DrawText(TEXT("질량/마찰/감쇠: C++ Chaos 적용"), FLinearColor(.65f, .9f, .7f), PhysicsPanelX + 10.f, PhysicsPanelY + 78.f, nullptr, .60f);
-		DrawText(TEXT("포크가 실제 지지할 때만 하중 반영"), FLinearColor(.75f, .8f, .9f), PhysicsPanelX + 10.f, PhysicsPanelY + 98.f, nullptr, .56f);
+	DrawRect(FLinearColor(.015f, .025f, .04f, .92f), PhysicsPanelX, PhysicsPanelY, PhysicsPanelWidth, 128.f);
+	DrawText(TEXT("하중 / Chaos 물리 상태"), FLinearColor(0.f, .85f, 1.f), PhysicsPanelX + 10.f, PhysicsPanelY + 8.f, nullptr, .82f);
+	DrawText(FString::Printf(TEXT("지지 하중: %.0f kg  |  속도: %.0f%%"), Forklift->GetSupportedLoadKg(), Forklift->GetCurrentDriveSpeedMultiplier() * 100.f), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 34.f, nullptr, .66f);
+	DrawText(FString::Printf(TEXT("표면 마찰: %.2f  |  충돌: %s"), Forklift->GetActiveLoadFriction(), *Forklift->GetActiveLoadCollisionStatus()), FLinearColor::White, PhysicsPanelX + 10.f, PhysicsPanelY + 54.f, nullptr, .60f);
+	DrawText(TEXT("질량/마찰/감쇠: C++ Chaos 적용"), FLinearColor(.65f, .9f, .7f), PhysicsPanelX + 10.f, PhysicsPanelY + 78.f, nullptr, .60f);
+	DrawText(TEXT("포크가 실제 지지할 때만 하중 반영"), FLinearColor(.75f, .8f, .9f), PhysicsPanelX + 10.f, PhysicsPanelY + 98.f, nullptr, .56f);
+
+	DrawText(FString::Printf(TEXT("안정 여유 %.1fcm | 전복 %s"), Forklift->GetCurrentStabilityMarginCm(),
+		Forklift->IsStabilityLimitActive() ? TEXT("주의") : TEXT("정상")), FLinearColor::Yellow,
+		PhysicsPanelX + 10.f, PhysicsPanelY + 112.f, nullptr, .56f);
+
 	}
 
-	const auto DrawNavigationPanel = [this, Forklift]()
+	const auto DrawNavigationPanel = [this, Forklift, bShowDiagnostics]()
 	{
 		if (Forklift->RackMenuZone != INDEX_NONE)
 		{
 			for (int32 Slot = 0; Slot <= AAutomatedForklift::RackSlotCount; ++Slot)
 			{
 				const bool bMove = Slot == AAutomatedForklift::RackSlotCount;
-				const FBox2D Rect = AAutomatedForklift::RackMenuButtonRect(Canvas->SizeX, Canvas->SizeY, Slot);
+				const FBox2D Button = AAutomatedForklift::RackMenuButtonRect(Canvas->SizeX, Canvas->SizeY, Slot);
 				const bool bHighlighted = bMove ? Forklift->RackMenuSlot != INDEX_NONE : Forklift->RackMenuSlot == Slot;
-				DrawRect(bHighlighted ? FLinearColor(.1f,.48f,.29f,1.f) : FLinearColor(.06f,.19f,.27f,.98f),
-					Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Rect.GetSize().Y);
+				DrawRect(bHighlighted ? FLinearColor(.1f,.48f,.29f,1.f) : FLinearColor(.06f,.19f,.27f,.98f), Button.Min.X, Button.Min.Y, Button.GetSize().X, Button.GetSize().Y);
 				const FString Label = bMove ? TEXT("이동") : FString::Printf(TEXT("%c-%02d"), TCHAR('A' + Forklift->RackMenuZone), Slot + 1);
-				DrawText(Label, FLinearColor::White, Rect.Min.X + 4.f, Rect.Min.Y + 7.f, nullptr, .65f);
+				DrawText(Label, FLinearColor::White, Button.Min.X+4.f, Button.Min.Y+7.f, nullptr, .65f);
 			}
 		}
+		if (!bShowDiagnostics) return;
 		TArray<FString> Lines;
 		Forklift->GetNavigationDiagnosticLines(Lines);
 		const float Width = FMath::Min(510.f, Canvas->SizeX * .43f);
-		const float X = Canvas->SizeX - Width - 18.f, Y = Canvas->SizeY - 200.f;
-		DrawRect(FLinearColor(.015f,.025f,.04f,.94f), X, Y, Width, 184.f);
+		const float Height = 48.f + Lines.Num() * 20.f;
+		const float X = Canvas->SizeX - Width - 18.f, Y = Canvas->SizeY - Height - 16.f;
+		DrawRect(FLinearColor(.015f,.025f,.04f,.94f), X, Y, Width, Height);
 		DrawText(TEXT("주행 / 센서 / 복구 상태"), FLinearColor(0.f,.85f,1.f), X+10.f,Y+8.f,nullptr,.85f);
 		for (int32 I=0; I<Lines.Num(); ++I)
 			DrawText(Lines[I], I==Lines.Num()-1 ? FLinearColor::Yellow : FLinearColor::White, X+10.f,Y+32.f+I*20.f,nullptr,.65f);
@@ -61,17 +83,20 @@ void AForkliftSensorHUD::DrawHUD()
 	const bool bRunning = Forklift->GetAutoPickupState() == EAutoPickupState::Detecting || Forklift->GetAutoPickupState() == EAutoPickupState::Approaching || Forklift->GetAutoPickupState() == EAutoPickupState::Aligning || Forklift->GetAutoPickupState() == EAutoPickupState::Inserting || Forklift->GetAutoPickupState() == EAutoPickupState::Lifting;
 
 	const float ButtonY = Canvas->SizeY - 72.f;
-	DrawText(TEXT("선반 선택 · 구역 → 번호 → 이동"),
-		FLinearColor::White, 24.f, ButtonY - 31.f, nullptr, .72f);
-
+	DrawRect(FLinearColor(.07f, .29f, .48f, .94f), 530.f, ButtonY, 220.f, 48.f);
+	DrawText(TEXT("대상 지도 (Tab)"), FLinearColor::White, 543.f, ButtonY + 12.f, nullptr, .9f);
+	DrawRect(FLinearColor(.31f, .31f, .12f, .94f), 760.f, ButtonY, 220.f, 48.f);
+	DrawText(TEXT("편대 배치 (Y)"), FLinearColor::White, 773.f, ButtonY + 12.f, nullptr, .9f);
+	DrawText(FString::Printf(TEXT("편대 %d/3 | %s | 안전 시험 T: 이동 장애물  X: 비상 정지"),
+		Forklift->GetDeployedFleetSize(), *Forklift->GetFleetOperationStatus()),
+		FLinearColor::Yellow, 530.f, ButtonY - 22.f, nullptr, .65f);
 	const FBox2D NavButton=AAutomatedForklift::NavigationButtonRect(Canvas->SizeY);
 	for (int32 Index = 0; Index < AAutomatedForklift::WorkStationCount; ++Index)
 	{
 		const bool bSelected = Forklift->RackMenuZone == Index || Forklift->GetSelectedWorkStation() == Index;
 		const FBox2D Rect = AAutomatedForklift::WorkStationButtonRect(Canvas->SizeY, Index);
-		DrawRect(bSelected ? FLinearColor(.1f, .48f, .29f, .95f) : FLinearColor(.09f, .28f, .38f, .95f), Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Rect.GetSize().Y);
-		DrawText(AAutomatedForklift::WorkStationLabel(Index),
-			FLinearColor::White, Rect.Min.X + 8.f, Rect.Min.Y + 13.f, nullptr, .8f);
+		DrawRect(bSelected ? FLinearColor(.1f,.48f,.29f,.95f) : FLinearColor(.09f,.28f,.38f,.95f), Rect.Min.X, Rect.Min.Y, Rect.GetSize().X, Rect.GetSize().Y);
+		DrawText(AAutomatedForklift::WorkStationLabel(Index), FLinearColor::White, Rect.Min.X+8.f, Rect.Min.Y+13.f, nullptr, .8f);
 	}
 	const bool NavActive = Forklift->IsNavigationActive() || Forklift->HasPendingWorkStation();
 	DrawRect(NavActive ? FLinearColor(.65f,.12f,.08f,.95f) : FLinearColor(.05f,.3f,.55f,.95f),NavButton.Min.X,NavButton.Min.Y,NavButton.GetSize().X,NavButton.GetSize().Y);
@@ -85,20 +110,10 @@ void AForkliftSensorHUD::DrawHUD()
 	if (const AForkliftPlayerController* Controller = Cast<AForkliftPlayerController>(PlayerOwner)) DrawText(Controller->GetWoodPalletPlacementStatus(), FLinearColor::Yellow, 274.f, ButtonY - 24.f, nullptr, .75f);
 	// This panel is independent of V preview and K collision debug. It is drawn
 	// only to the player HUD, never into the sensor render target.
-	if (Forklift->IsStatusHudVisible())
+	if (bShowDiagnostics)
 	{
 	TArray<FString> Diagnostics; Forklift->GetAutoPickupDiagnosticLines(Diagnostics);
 
-	if (!Forklift->IsDetailedSensorDiagnostics() && Diagnostics.Num() > 15)
-	{
-		// Basic panel keeps current gates visible; J retains every pair/plane/mask
-		// diagnostic without allowing the right panel to run offscreen.
-		TArray<FString> Basic; const int32 HeadCount=FMath::Min(10,Diagnostics.Num());
-		for(int32 I=0;I<HeadCount;++I) Basic.Add(Diagnostics[I]);
-		for(int32 I=FMath::Max(HeadCount,Diagnostics.Num()-6);I<Diagnostics.Num();++I) Basic.Add(Diagnostics[I]);
-		Diagnostics=MoveTemp(Basic);
-	}
-	
 	const float PanelWidth = 430.f, LineHeight = 20.f, PanelHeight = 30.f + Diagnostics.Num() * LineHeight;
 	const float PanelX = Canvas->SizeX - PanelWidth - 18.f, PanelY = FMath::Max(90.f, Canvas->SizeY - PanelHeight - 190.f);
 	DrawRect(FLinearColor(.02f, .02f, .02f, .82f), PanelX, PanelY, PanelWidth, PanelHeight);
@@ -372,9 +387,9 @@ void AForkliftSensorHUD::DrawHUD()
 		}
 	}
 	}
-	if (Forklift->IsStatusHudVisible()) DrawNavigationPanel();
+	DrawNavigationPanel();
 	// Draw last so the optional RGB-D preview cannot cover load telemetry.
-	if (Forklift->IsStatusHudVisible())
+	if (bShowDiagnostics)
 	{
 		DrawRect(FLinearColor(.015f, .025f, .04f, .92f), PhysicsPanelX, PhysicsPanelY, PhysicsPanelWidth, 128.f);
 		DrawText(TEXT("하중 / Chaos 물리 상태"), FLinearColor(0.f, .85f, 1.f), PhysicsPanelX + 10.f, PhysicsPanelY + 8.f, nullptr, .82f);
@@ -445,4 +460,5 @@ void AForkliftSensorHUD::DrawHUD()
 			DrawText(FString::Printf(TEXT("%d. %s (Z %.0f cm)"), Index + 1, *Target->GetName(), Target->GetActorLocation().Z), FLinearColor::White, Button.Min.X + 5.f, Button.Min.Y + 4.f, nullptr, .6f);
 		}
 	}
+	DrawBatteryPanel();
 }

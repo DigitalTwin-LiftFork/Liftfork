@@ -18,6 +18,10 @@ class UTextureRenderTarget2D;
 class UPhysicsConstraintComponent;
 class UPhysicalMaterial;
 class UForkliftNavigationSensorComponent;
+class UForkliftTransportComponent;
+class AForkliftSafetyZone;
+class AFactoryTrafficTestCart;
+class AForkliftFleetManager;
 
 class APallet;
 
@@ -136,6 +140,7 @@ class DIGITALTWIN_API AAutomatedForklift : public APawn
 
 public:
 	AAutomatedForklift();
+	UPROPERTY(VisibleAnywhere, Category="Transport") TObjectPtr<UForkliftTransportComponent> TransportCoordinator;
 	virtual void Tick(float DeltaSeconds) override;
 	virtual void SetupPlayerInputComponent(UInputComponent* PlayerInputComponent) override;
 
@@ -170,7 +175,7 @@ public:
 	UPROPERTY(VisibleAnywhere, Category="Stability|Rollover") bool bChassisTippedOver = false;
 	UPROPERTY(VisibleAnywhere, Category="Stability|Rollover") float ChassisRolloverAngleDeg = 0.f;
 	/** Fork-to-load friction multiplier; Chaos combines this with the pallet's surface friction. */
-	UPROPERTY(EditAnywhere, Category="Load handling|Physics", meta=(ClampMin="0.0", ClampMax="1.5")) float ForkLoadFrictionCoefficient = .25f;
+	UPROPERTY(EditAnywhere, Category="Load handling|Physics", meta=(ClampMin="0.0", ClampMax="1.5")) float ForkLoadFrictionCoefficient = .65f;
 	UPROPERTY(VisibleAnywhere, Category="Load handling|Physics") bool bSupportedLoadSlipRisk = false;
 	UPROPERTY(VisibleAnywhere, Category="Load handling|Physics") float SupportedLoadAccelerationCmPerSec2 = 0.f;
 	/** Impact thresholds use estimated impulse in N*s from closing speed and effective truck/load mass. */
@@ -183,6 +188,14 @@ public:
 	UPROPERTY(VisibleAnywhere, Category="Collision safety") FString LastCollisionSeverity = TEXT("None");
 	UPROPERTY(VisibleAnywhere, Category="Collision safety") bool bImpactSafetyStopActive = false;
 	UPROPERTY(VisibleAnywhere, Category="Collision safety") bool bImpactLoadEjectTriggered = false;
+	/** Simulation traffic interlock tuning; values are not industrial safety certification data. */
+	UPROPERTY(EditAnywhere, Category="Factory safety", meta=(ClampMin="0.0", ClampMax="500.0")) float SafetyStoppingMarginCm = 120.f;
+	UPROPERTY(EditAnywhere, Category="Factory safety", meta=(ClampMin="0.0", ClampMax="200.0")) float SafetyStaticClearanceCm = 40.f;
+	UPROPERTY(EditAnywhere, Category="Factory safety", meta=(ClampMin="0.0", ClampMax="100.0")) float SafetyFootprintMarginCm = 20.f;
+	UPROPERTY(EditAnywhere, Category="Factory safety", meta=(ClampMin="0.0", ClampMax="1.0")) float SafetyReactionTimeSeconds = .3f;
+	UPROPERTY(EditAnywhere, Category="Factory safety", meta=(ClampMin="0.0", ClampMax="3.0")) float SafetyClearPathHoldSeconds = .75f;
+	UPROPERTY(VisibleAnywhere, Category="Factory safety") bool bManualEmergencyStopActive = false;
+	UPROPERTY(VisibleAnywhere, Category="Factory safety") FString SafetyInterlockStatus = TEXT("안전 감시 대기");
 	UPROPERTY(EditAnywhere, Category="Drive debug") bool bEnableDriveDebug = false;
 	UPROPERTY(EditAnywhere, Category="Drive debug", meta=(ClampMin="0.05")) float DriveDebugIntervalSeconds = 0.25f;
 	UPROPERTY(EditAnywhere, Category="Drive debug") bool bDrawDriveDebug = false;
@@ -234,6 +247,7 @@ public:
 	 * collision, so these rails prevent dynamic pallets/cargo from passing
 	 * through the two upright steel members. */
 	UPROPERTY(VisibleAnywhere, Category="Collision") TObjectPtr<UBoxComponent> LeftMastRailCollision;
+	UPROPERTY(VisibleAnywhere, Category="Collision") TObjectPtr<UBoxComponent> ForkBackrestCollision;
 	UPROPERTY(VisibleAnywhere, Category="Collision") TObjectPtr<UBoxComponent> RightMastRailCollision;
 	UPROPERTY(VisibleAnywhere, Category="Collision") TObjectPtr<UBoxComponent> MastTopCrossbarCollision;
 	/** Query-only self-occluders used by the LiDAR; they never participate in vehicle physics. */
@@ -387,6 +401,7 @@ public:
 	/** Reapplies sizes after editing Dimensions in the Details panel (safe during construction). */
 	virtual void OnConstruction(const FTransform& Transform) override;
 	virtual void BeginPlay() override;
+    virtual void PostLoad() override;
 	UTextureRenderTarget2D* GetPalletSensorRenderTarget() const { return PalletSensorRenderTarget; }
 	float GetSupportedLoadKg() const { return SupportedLoadKg; }
 	bool IsOverRatedCapacity() const { return bOverRatedCapacity; }
@@ -480,14 +495,30 @@ public:
 	int32 RackMenuZone = INDEX_NONE;
 	int32 RackMenuSlot = INDEX_NONE;
 	static FBox2D RackMenuButtonRect(float Width, float Height, int32 Slot);
-	void GoToStation(int32 Index, int32 Slot = INDEX_NONE);
+	void GoToStation(int32 Index, int32 Slot = INDEX_NONE, bool bResumingPendingRequest = false);
+	bool GoToFleetPickupPoint(const FVector& WorldPoint);
 	bool IsSupportedPallet(const AActor* Actor) const;
 	bool HasPendingWorkStation() const { return PendingWorkStation != INDEX_NONE; }
 	int32 GetSelectedWorkStation() const { return HasPendingWorkStation() ? PendingWorkStation : ActiveWorkStation; }
 	bool IsWorkStationRegistered(int32 Index) const;
 	FVector2D GetWorkStationPosition(int32 Index) const { return WorkStations[Index].Position; }
+	bool GetWorkStationSlotDeck(int32 Index, int32 Slot, FBox& OutDeck) const;
+	bool HasSupportedPallet() const { return bIsLoaded || CarriedPallet != nullptr || !SupportedLoadActors.IsEmpty(); }
+	bool IsRackHeightAlignmentActive() const { return RackHeightTarget.IsSet(); }
 	void ToggleNavigation();
 	void StopNavigation();
+	/** Fleet controls: set by the manager when this vehicle joins the fleet. */
+	void SetFleetIdentity(int32 InFleetId, AForkliftFleetManager* InManager);
+	void SetFleetOperationMessage(const FString& Message) { FleetOperationStatus = Message; }
+	void SetFleetProtectedRegion(const FBox& Region, bool bEnabled);
+	int32 GetFleetId() const { return FleetId; }
+	bool IsEmergencyStopActive() const { return bManualEmergencyStopActive; }
+	const FString& GetSafetyInterlockStatus() const { return SafetyInterlockStatus; }
+	const FString& GetFleetOperationStatus() const { return FleetOperationStatus; }
+	int32 GetDeployedFleetSize() const;
+	bool TryFleetDeadlockYield(const FString& Reason);
+	void ToggleFleetOperation();
+	void StopFleetWork();
 	const FString& GetNavigationStatus() const { return NavigationStatus; }
 	void GetNavigationDiagnosticLines(TArray<FString>& OutLines) const;
 	const TArray<FVector2D>& GetNavigationRoute() const { return NavigationRoute; }
@@ -499,6 +530,7 @@ public:
 	static FString AutoPickupStateToString(EAutoPickupState State);
 
 private:
+	friend class UForkliftTransportComponent;
 	void BeginNavigationRecovery(const FString& Reason);
 	float NavigationRecoveryStart = -1.f;
 	int32 NavigationRecoveryScan = 0, NavigationRecoveryAttempts = 0, NavigationEscapeAttempts = 0;
@@ -513,6 +545,9 @@ private:
 	int32 PendingRackSlot = INDEX_NONE;
 	int32 ActiveRackSlot = INDEX_NONE;
 	TOptional<FBox> RackUpperDecks[WorkStationCount][RackBayCount][2];
+	UPROPERTY(EditAnywhere, Category="Navigation|Simulation") bool bAllowSimulatorPoseFallback = true;
+	UPROPERTY(EditAnywhere, Category="Camera|Mount") bool bCameraPanTiltMount = true;
+	UPROPERTY(EditAnywhere, Category="Camera|Mount", meta=(ClampMin="1.0", ClampMax="90.0")) float CameraMountTurnSpeedDegPerSec = 30.f;
 	TOptional<FBox> RackHeightTarget;
 	float RackHeightStarted = 0.f;
 	float RackHeightCommand = 0.f;
@@ -551,6 +586,20 @@ private:
 	int32 FactoryPoseGeneration = INDEX_NONE;
 	float FactoryMapToWorldYaw = 0.f;
 	FVector2D FactoryMapOriginInWorld = FVector2D::ZeroVector;
+	void ScanRackRows();
+	void GoToServicePoint(const FVector& WorldGoal, bool bUnload = false);
+    bool bServiceUnload = false;
+	TOptional<FVector> FactoryServiceGoal;
+	TOptional<float> FactoryServiceHeading;
+	struct FDockingPoint { FVector Position; float Yaw; float Direction; bool bFinal; };
+	TArray<FDockingPoint> DockingRoute;
+	int32 DockingRouteIndex = 0;
+    bool bDockingModeActive = false;
+	FVector DockingProgressPosition = FVector::ZeroVector;
+	float DockingProgressTime = 0.f;
+	bool IsDockingPoseClear(const FVector& Position, float YawDegrees) const;
+	bool PlanDockingRoute();
+	void UpdateDockingRoute(float Dt);
 	void ResolveWorkStations(const class UForkliftSlamComponent& Slam, const FVector2D& Start);
 	bool IsFactoryAisleClear(const FVector& Position, float Radius) const;
 	TArray<FVector2D> ExplorationVisited;
@@ -560,17 +609,25 @@ private:
 	bool bNavigationActive = false, bNavigationGoalSet = false, bNavigationGoalIsManual = false;
 	TWeakObjectPtr<AActor> NavigationPickupTarget;
 	bool bNavigationPickupTask = false;
+	bool bNavigationPickupHeadingAdjust = false;
 	bool bNavigationPickupLowering = false;
 	float NavigationPickupLiftCommand = 0.f, NavigationPickupLowerProgressLift = 0.f, NavigationPickupLowerProgressTime = 0.f;
 	FVector NavigationPickupTargetStart = FVector::ZeroVector;
 	FQuat NavigationPickupTargetStartRotation = FQuat::Identity;
 	float NavigationPickupHeadingWorldRad = 0.f;
 	float NavigationPickupDiagnosticTime = -BIG_NUMBER;
+	bool bFleetPickupGoal = false;
+	float FleetPickupHeadingWorldRadians = 0.f;
 	int32 NavigationMapGeneration = -1;
 	FVector2D NavigationGoal = FVector2D::ZeroVector, NavigationProgressPosition = FVector2D::ZeroVector;
 	TArray<FVector2D> NavigationRoute;
 	float NavigationReplanTime = 0.f, NavigationProgressTime = 0.f;
 	FString NavigationStatus = TEXT("하단 랜덤 순찰 시작 버튼을 누르세요");
+	UPROPERTY(VisibleAnywhere, Category="Fleet") int32 FleetId = INDEX_NONE;
+	UPROPERTY(VisibleAnywhere, Category="Fleet") FString FleetOperationStatus = TEXT("대기");
+	FBox FleetProtectedRegion{ForceInit};
+	bool bFleetProtectedRegionActive = false;
+	TWeakObjectPtr<AForkliftFleetManager> FleetManager;
 	float DriveInput = 0.f, SteerInput = 0.f, LiftInput = 0.f, ReachInput = 0.f, SideShiftInput = 0.f;
 	/** Automatic commands deliberately use a separate channel. Axis bindings invoke
 	 * their callbacks with zero every frame, so sharing DriveInput would erase a
@@ -587,6 +644,7 @@ private:
 	bool bTransportPickupContactPending = false;
 	float TransportPickupRetryAt = 0.f;
 	float TransportPhaseElapsed = 0.f;
+	float TransportSupportLossSeconds = 0.f;
 	FVector TransportBackOutStart = FVector::ZeroVector;
 	float TransportBackOutTargetCm = 200.f;
 	bool bNavigationEscapeBackOut = false;
@@ -608,6 +666,9 @@ private:
 	int32 RolloverSupportEdgeIndex = INDEX_NONE;
 	float LastSupportedLoadSlipLogTime = -BIG_NUMBER;
 	float CollisionSafetyStopRemainingSeconds = 0.f;
+	float SafetyClearPathHoldRemainingSeconds = 0.f;
+	FString LastLoggedSafetyInterlockStatus;
+	UPROPERTY(Transient) TObjectPtr<AFactoryTrafficTestCart> TrafficTestCart;
 	float CollisionMeasureDeltaSeconds = 1.f / 60.f;
 	int32 LastImpactResponseFrameNumber = INDEX_NONE;
 	int32 LastLoadEjectFrameNumber = INDEX_NONE;
@@ -829,6 +890,8 @@ private:
 	void SaveRgbExposureSweepArtifact(const TArray<FColor>& Pixels, float ExposureBias, int32 CaptureId, const FString& CaptureKind) const;
 
 	void ToggleSlamMapDebug();
+	void ToggleTrafficTestCart();
+	void ToggleManualEmergencyStop();
 
 	void UpdateAutoPickup(float DeltaSeconds);
 	void SetAutoPickupState(EAutoPickupState NewState, const FString& Status);
@@ -858,6 +921,7 @@ private:
 	void ConfigureLiftHeightReference();
 	void UpdateMastVisuals(float ActualLiftCm);
 	void LogInputInvocation(const TCHAR* InputName, float Value);
+	float ApplyFactorySafetyInterlocks(float RequestedSpeedCmPerSec, float DeltaSeconds);
 	void ApplyDimensions();
 	void SpawnPallet();
 	void InteractWithPallet();
