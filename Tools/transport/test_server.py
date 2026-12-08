@@ -265,6 +265,27 @@ class TransportTests(unittest.TestCase):
             self.assertEqual(second.rows()[0]['status'], 'interrupted')
             second.db.close()
 
+    def test_last_snapshot_persists_but_is_offline_after_restart(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / 'warehouse.sqlite')
+            first = Coordinator(path)
+            first.sync(dict(self.data, pallets=[dict(id='P-001', x=10, y=20, z=30)]))
+            first.db.close()
+            second = Coordinator(path)
+            restored = second.state()
+            self.assertFalse(restored['online'])
+            self.assertEqual(restored['snapshot']['pallets'][0], dict(id='P-001', x=10, y=20, z=30))
+            second.db.close()
+
+    def test_new_session_keeps_previous_inventory_history(self):
+        old = dict(self.data, pallets=[dict(id='P-001', x=10, y=20, z=30)])
+        self.c.sync(old)
+        self.c.seen = 0
+        self.c.sync(dict(self.data, session='truck2', pallets=[]))
+        archived = self.c.db.execute('SELECT payload FROM session_snapshots WHERE session=?', ('truck1',)).fetchone()
+        import json
+        self.assertEqual(json.loads(archived['payload'])['pallets'][0]['id'], 'P-001')
+
 
 if __name__ == '__main__':
     unittest.main(verbosity=2)

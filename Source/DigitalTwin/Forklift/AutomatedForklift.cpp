@@ -2379,6 +2379,7 @@ void AAutomatedForklift::ToggleAutoPickup()
 	++AutoPickupAttemptId;
 	bDetectionBackoutActive = bDetectionBackoutAttempted = false;
 	bDetectionBackoutReacquiringLockedTarget = false;
+	bAutoInsertionReachPhase = bAutoPickupRetracting = false;
 	AutoPickupRecoveryBackoutAttempts = 0;
 	InitialOpeningSearchBackouts = 0; InitialSearchYawStartDeg = InitialSearchYawOffsetDeg = 0.f;
 	ClearAutomaticCommands();
@@ -3791,16 +3792,21 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 					AutoPickupStatus = TEXT("hold: select the target pallet before verifying the insertion path");
 					return;
 				}
-				const FVector PlannedDelta = GetActorForwardVector().GetSafeNormal2D() * AutoRequiredForkAdvanceCm;
+				const float HalfOrReachLimitedDepth = FMath::Max(VerifiedInsertionDepthCm * .5f, VerifiedInsertionDepthCm - ChassisReachRemaining);
+				const float PlannedChassisAdvance = FMath::Clamp(ChassisTipToFront + HalfOrReachLimitedDepth, 0.f, AutoRequiredForkAdvanceCm);
+				const float PlannedReachAdvance = AutoRequiredForkAdvanceCm - PlannedChassisAdvance;
+				if (PlannedReachAdvance > ChassisReachRemaining + .1f) { AutoPickupStatus = TEXT("hold: remaining insertion exceeds reach stroke"); return; }
+				const FVector PlannedDelta = GetActorForwardVector().GetSafeNormal2D() * PlannedChassisAdvance;
+				const FVector PlannedForkDelta = GetActorForwardVector().GetSafeNormal2D() * AutoRequiredForkAdvanceCm;
 				FHitResult PlannedHit;
 				if (SweepForkliftBody(PlannedDelta, TEXT("auto insertion planned body path"), PlannedHit) ||
-					IsForkAxisMotionBlockedByFixedObstacle(PlannedDelta, TEXT("auto insertion planned fork path")))
+					IsForkAxisMotionBlockedByFixedObstacle(PlannedForkDelta, TEXT("auto insertion planned fork path")))
 				{
 					AutoPickupStatus = FString::Printf(TEXT("hold: planned straight insertion path blocked by %s"), *GetNameSafe(PlannedHit.GetActor()));
 					if (bNewHeightSensorDecision) UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_GATE] attempt=%d target=%d sensor=%d analysis=%d reason=path-blocked actor=%s travel=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, *GetNameSafe(PlannedHit.GetActor()), AutoRequiredForkAdvanceCm);
 					return;
 				}
-				AutoRequiredForwardTravelCm = AutoRequiredForkAdvanceCm;
+				AutoRequiredForwardTravelCm = PlannedChassisAdvance;
 				AutoMaximumForwardTravelCm = AutoRequiredForwardTravelCm + 1.f;
 				AutoInsertionStartLocation = GetActorLocation();
 				AutoInsertionStartForward = GetActorForwardVector().GetSafeNormal2D();
@@ -3830,10 +3836,11 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				AutoInsertionBaselineLateralCm = ChassisVerifiedLateral;
 				bAutoInsertionOcclusionConfirmed = false;
 				AutoInsertionStartReachCm = ReachCm;
-				AutoReachTargetCm = ReachCm;
+				AutoReachTargetCm = ReachCm + PlannedReachAdvance;
+				bAutoInsertionReachPhase = false;
 				AutoSideShiftInput = AutoLiftInput = AutoReachInput = 0.f;
 				UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] insertion attempt=%d target=%d sensor=%d analysis=%d time=%.3f tipToFront=%.2f travel=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, GetWorld()->GetTimeSeconds(), ChassisTipToFront, AutoRequiredForwardTravelCm);
-				SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("RGB-D aligned; validated straight path %.1fcm, up to 8cm/s, R/F held"), AutoRequiredForwardTravelCm));
+				SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("validated: chassis %.1fcm then reach %.1fcm"), AutoRequiredForwardTravelCm, PlannedReachAdvance));
 				return;
 			}
 			AutoPickupStatus = TEXT("hold: fresh RGB-D required to validate the straight insertion path");
@@ -3846,6 +3853,41 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 	}
 	if (AutoPickupState == EAutoPickupState::Inserting)
 	{
+		if (bAutoInsertionReachPhase)
+		{
+			AutoDriveInput = AutoSteerInput = 0.f; DriveInput = SteerInput = 0.f;
+			const float Now = GetWorld()->GetTimeSeconds();
+			const float Remaining = AutoReachTargetCm - ReachCm;
+			if (FVector::Dist2D(GetActorLocation(), AutoReachPhaseStartLocation) > 1.f || FVector::DotProduct(GetActorForwardVector().GetSafeNormal2D(), AutoInsertionStartForward) < FMath::Cos(FMath::DegreesToRadians(2.f)) || FMath::Abs(LiftCm - AutoInsertionStartLiftCm) > .1f || FMath::Abs(SideShiftCm - AutoInsertionStartSideShiftCm) > .1f)
+			{ CancelAutoPickup(TEXT("리치 삽입 중 차체 또는 정렬 축이 계획에서 이탈"), true); return; }
+			if (!AutoPickupSelectedPallet.IsValid() || FVector::Dist(AutoPickupSelectedPallet->GetActorLocation(), AutoInsertionTargetStartLocation) > 3.f || bImpactSafetyStopActive || (LastCollisionHit.bBlockingHit && Now <= LastCollisionHitExpireTime))
+			{ CancelAutoPickup(TEXT("리치 삽입 중 대상 이동 또는 충돌 감지"), true); return; }
+			if (FMath::Abs(CurrentForwardSpeedCmPerSec) > .5f) { AutoPickupStatus = TEXT("차체 정지 확인 후 리치 삽입 대기"); AutoReachPhaseLastProgressTime = Now; return; }
+			if (Remaining <= .2f)
+			{
+				AutoLiftStartCm = LiftCm; AutoLiftPalletStartZ = AutoPickupSelectedPallet->GetActorLocation().Z;
+				bAutoInsertionReachPhase = false;
+				SetAutoPickupState(EAutoPickupState::Lifting, TEXT("리치 삽입 완료 — 선택 파레트 물리 인양 확인")); return;
+			}
+			if (ReachCm >= AutoReachPhaseLastProgressCm + .25f) { AutoReachPhaseLastProgressCm = ReachCm; AutoReachPhaseLastProgressTime = Now; }
+			if (Now - AutoReachPhaseLastProgressTime > 3.f) { CancelAutoPickup(TEXT("리치 삽입 명령 후 실제 행정 정체"), true); return; }
+			const auto IsForkOccluding = [this](const FVector& World)
+			{
+				if (!PalletSensorCapture) return false;
+				const FVector Start = PalletSensorCapture->GetComponentLocation(), Direction = World - Start;
+				for (const UPrimitiveComponent* Part : {static_cast<const UPrimitiveComponent*>(LeftForkVisual.Get()), static_cast<const UPrimitiveComponent*>(RightForkVisual.Get())})
+					if (Part && Part->IsVisible() && FMath::LineBoxIntersection(Part->Bounds.GetBox(), Start, World, Direction)) return true;
+				return false;
+			};
+			if (!bFresh && !(bLockedTargetWorldValid && (IsForkOccluding(LockedTargetLeftWorld) || IsForkOccluding(LockedTargetRightWorld))))
+			{ AutoPickupStatus = TEXT("리치 삽입 정지: 새 관측 또는 실제 포크 가림 확인 필요"); AutoReachPhaseLastProgressTime = Now; if (AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds) CancelAutoPickup(TEXT("리치 삽입 관측 복구 시간 초과"), true); return; }
+			const FVector Delta = GetActorForwardVector() * FMath::Min(Remaining, FMath::Max(.1f, Motion.ReachSpeedCmPerSec * DeltaSeconds * .25f));
+			if (IsForkAxisMotionBlockedByFixedObstacle(Delta, TEXT("auto reach insertion safety"))) { CancelAutoPickup(TEXT("리치 삽입 경로 장애물"), true); return; }
+			AutoReachInput = FMath::Clamp(Remaining / FMath::Max(.001f, Motion.ReachSpeedCmPerSec * DeltaSeconds), 0.f, .25f);
+			LastAutoInsertionTravelCm = AutoRequiredForwardTravelCm + ReachCm - AutoInsertionStartReachCm;
+			AutoPickupStatus = FString::Printf(TEXT("차체 정지: 리치 삽입 %.1f / %.1fcm"), ReachCm, AutoReachTargetCm);
+			return;
+		}
 	{
 		// Chassis insertion: R/F remains fixed.  The vehicle sweep is therefore
 		// the real contact path of the forks and dynamic pallet.
@@ -4069,9 +4111,11 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				CancelAutoPickup(TEXT("insertion reached: selected pallet unavailable; physical lift not started"), true);
 				return;
 			}
-			AutoLiftStartCm = LiftCm;
-			AutoLiftPalletStartZ = Selected->GetActorLocation().Z;
-			SetAutoPickupState(EAutoPickupState::Lifting, TEXT("insertion reached; verifying selected pallet support and rise"));
+			bAutoInsertionReachPhase = true; AutoPickupStateElapsed = 0.f;
+			AutoReachPhaseStartLocation = GetActorLocation();
+			AutoReachPhaseLastProgressCm = ReachCm; AutoReachPhaseLastProgressTime = GetWorld()->GetTimeSeconds();
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_REACH_INSERT] target=%s chassis=%.2f reach=%.2f targetReach=%.2f"), *GetNameSafe(Selected), ChassisTravel, ReachCm, AutoReachTargetCm);
+			AutoPickupStatus = TEXT("차체 정지 후 R 리치 삽입 준비");
 		}
 		else if (ChassisTravel > AutoMaximumForwardTravelCm || bLastAutoDriveBlocked || AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds)
 		{
@@ -4126,7 +4170,42 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		return;
 	#endif
 	}
-	if (AutoPickupState == EAutoPickupState::Lifting) { AutoLiftInput = AutoLiftSpeedScale; float Rise = 0.f; bLastPhysicalPalletContact = HasPhysicalPalletLift(Rise); LastPhysicalPalletRiseCm = Rise; AutoPickupStatus = bLastPhysicalPalletContact ? TEXT("인양 중 — 파레트 물리 접촉 확인") : TEXT("인양 중 — 파레트 지지 접촉 확인 대기"); if (bLastPhysicalPalletContact) { AutoLiftInput = 0.f; SetAutoPickupState(EAutoPickupState::Complete, FString::Printf(TEXT("파레트 물리 접촉 및 상승 %.1fcm 확인"), Rise)); } else if (LiftCm >= AutoLiftStartCm + AutoTestLiftCm || AutoPickupStateElapsed > 5.f) CancelAutoPickup(TEXT("포크는 상승했으나 파레트 상승을 확인하지 못함"), true); }
+	if (AutoPickupState == EAutoPickupState::Lifting)
+	{
+		AutoDriveInput = AutoSteerInput = 0.f; DriveInput = SteerInput = 0.f;
+		float Rise = 0.f; bLastPhysicalPalletContact = HasPhysicalPalletLift(Rise); LastPhysicalPalletRiseCm = Rise;
+		if (!bAutoPickupRetracting)
+		{
+			const float ClearanceRise = FMath::Max(2.1f, AutoPickupClearanceRiseCm);
+			if (bLastPhysicalPalletContact && Rise >= ClearanceRise)
+			{
+				bAutoPickupRetracting = true; AutoPickupStateElapsed = 0.f;
+				AutoReachPhaseLastProgressCm = ReachCm; AutoReachPhaseLastProgressTime = GetWorld()->GetTimeSeconds();
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_REACH_RETRACT] target=%s rise=%.2f reach=%.2f"), *GetNameSafe(AutoPickupSelectedPallet.Get()), Rise, ReachCm);
+			}
+			else if (LiftCm >= AutoLiftStartCm + FMath::Min(AutoTestLiftCm, FMath::Max(ClearanceRise, AutoPickupClearanceMaxForkTravelCm)) || AutoPickupStateElapsed > 15.f)
+			{ CancelAutoPickup(TEXT("파레트의 지지 및 충분한 받침면 이격을 확인하지 못함"), true); return; }
+			else
+			{
+				const float LiftScale = FMath::Clamp(AutoPickupClearanceLiftSpeedScale, .01f, .25f);
+				const float LiftRate = bIsLoaded ? Motion.LoadedLiftSpeedCmPerSec : Motion.UnloadedLiftSpeedCmPerSec;
+				const FVector Delta = GetActorUpVector() * FMath::Max(.01f, LiftRate * LiftScale * DeltaSeconds);
+				FHitResult LiftHit;
+				if (AutoPickupSelectedPallet.IsValid() && IsSupportedPallet(AutoPickupSelectedPallet.Get()) && SweepCarriedPallet(Delta, TEXT("pickup clearance load sweep"), LiftHit))
+				{ CancelAutoPickup(TEXT("미세 인양 중 적재물 상부 장애물 감지"), true); return; }
+				AutoLiftInput = LiftScale; AutoPickupStatus = FString::Printf(TEXT("물리 인양 및 선반 이격 확인: %.1f / %.1fcm"), Rise, ClearanceRise); return;
+			}
+		}
+		if (!bLastPhysicalPalletContact) { CancelAutoPickup(TEXT("리치 복귀 중 선택 파레트 지지 상실"), true); return; }
+		if (ReachCm <= .2f) { bAutoPickupRetracting = false; SetAutoPickupState(EAutoPickupState::Complete, FString::Printf(TEXT("파레트 지지·상승 %.1fcm 및 리치 복귀 확인"), Rise)); return; }
+		const float Now = GetWorld()->GetTimeSeconds();
+		if (ReachCm <= AutoReachPhaseLastProgressCm - .25f) { AutoReachPhaseLastProgressCm = ReachCm; AutoReachPhaseLastProgressTime = Now; }
+		if (Now - AutoReachPhaseLastProgressTime > 3.f) { CancelAutoPickup(TEXT("리치 복귀 중 실제 행정 정체"), true); return; }
+		const FVector Delta = -GetActorForwardVector() * FMath::Min(ReachCm, FMath::Max(.1f, Motion.ReachSpeedCmPerSec * DeltaSeconds * .2f)); FHitResult Hit;
+		if (IsForkAxisMotionBlockedByFixedObstacle(Delta, TEXT("auto reach retract fork")) || SweepCarriedPallet(Delta, TEXT("auto reach retract pallet"), Hit)) { CancelAutoPickup(TEXT("리치 복귀 중 포크 또는 적재물 경로 장애물"), true); return; }
+		AutoReachInput = -FMath::Clamp(ReachCm / FMath::Max(.001f, Motion.ReachSpeedCmPerSec * DeltaSeconds), 0.f, .2f);
+		AutoPickupStatus = FString::Printf(TEXT("파레트 지지 확인 — F 리치 복귀 %.1fcm"), ReachCm);
+	}
 
 	// The RGB-D/reach implementation above is the active state machine.
 }

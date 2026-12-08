@@ -390,6 +390,10 @@ public:
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoMaximumInsertionCm = 115.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoMaximumApproachTravelCm = 260.f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoTestLiftCm = 15.f;
+	/** Small physical clearance before retracting from a rack, measured on the selected pallet. */
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="2.1")) float AutoPickupClearanceRiseCm = 2.5f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="2.5")) float AutoPickupClearanceMaxForkTravelCm = 8.f;
+	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion", meta=(ClampMin="0.01", ClampMax="0.25")) float AutoPickupClearanceLiftSpeedScale = .06f;
 	/** Pixel target is a calibrated simulation setting for the carriage camera, not an object-coordinate lookup. */
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Vision") float AutoTargetOpeningCenterYRatio = .58f;
 	UPROPERTY(EditAnywhere, Category="Auto pickup|Motion") float AutoVerticalToleranceCm = 1.5f;
@@ -730,6 +734,9 @@ private:
 	float AutoInsertionStartLiftCm = 0.f, AutoInsertionStartSideShiftCm = 0.f;
 	float AutoInsertionBaselineLateralCm = 0.f;
 	bool bAutoInsertionOcclusionConfirmed = false;
+	bool bAutoInsertionReachPhase = false, bAutoPickupRetracting = false;
+	FVector AutoReachPhaseStartLocation = FVector::ZeroVector;
+	float AutoReachPhaseLastProgressCm = 0.f, AutoReachPhaseLastProgressTime = 0.f;
 	float AutoInsertionPlanTimeoutSeconds = 0.f;
 	float AutoInsertionInitialGapCm = 0.f;
 	float AutoInsertionLastObservedTravelCm = 0.f;

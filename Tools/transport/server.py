@@ -27,6 +27,8 @@ class Coordinator:
         self.db.execute("""CREATE TABLE IF NOT EXISTS receipts(
           id TEXT PRIMARY KEY, pallet TEXT NOT NULL UNIQUE, item TEXT NOT NULL, mass REAL NOT NULL,
           bay TEXT NOT NULL, session TEXT NOT NULL, status TEXT NOT NULL, message TEXT NOT NULL DEFAULT '', created REAL NOT NULL)""")
+        self.db.execute("CREATE TABLE IF NOT EXISTS last_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL, captured REAL NOT NULL)")
+        self.db.execute("CREATE TABLE IF NOT EXISTS session_snapshots (session TEXT PRIMARY KEY, payload TEXT NOT NULL, captured REAL NOT NULL)")
         self.db.execute("UPDATE receipts SET status='interrupted',message='서버 재시작: 생성 여부를 현장에서 확인하세요' WHERE status='pending'")
         for table in ('jobs', 'receipts'):
             if 'archived' not in {row[1] for row in self.db.execute(f'PRAGMA table_info({table})')}:
@@ -35,7 +37,8 @@ class Coordinator:
         self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
                         "WHERE status IN ('assigned','moving','unloading','withdrawing')", (time.time(),))
         self.db.commit()
-        self.snapshot = {}
+        saved = self.db.execute("SELECT payload FROM last_snapshot WHERE id=1").fetchone()
+        self.snapshot = json.loads(saved['payload']) if saved else {}
         self.seen = 0.0
         self.session = None
         self.charging_command = None
@@ -185,8 +188,15 @@ class Coordinator:
                 self.charging_command = None
             if self.battery_test_command and data.get("battery_test_ack") == self.battery_test_command["id"]:
                 self.battery_test_command = None
+            # Preserve the previous play session before a new UE world replaces
+            # the live snapshot. This is historical evidence, not permission
+            # to recreate actors or resume unfinished physical operations.
+            previous_session = self.snapshot.get('session') if self.snapshot else None
+            if previous_session and previous_session != session:
+                self.db.execute("INSERT INTO session_snapshots(session,payload,captured) VALUES(?,?,?) ON CONFLICT(session) DO UPDATE SET payload=excluded.payload,captured=excluded.captured", (previous_session, json.dumps(self.snapshot, ensure_ascii=False), self.seen or time.time()))
             self.snapshot = data
             self.seen = time.time()
+            self.db.execute("INSERT INTO last_snapshot(id,payload,captured) VALUES(1,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,captured=excluded.captured", (json.dumps(data, ensure_ascii=False), self.seen))
             report = data.get("report")
             if report:
                 row = self.db.execute("SELECT * FROM jobs WHERE id=? AND session=?",

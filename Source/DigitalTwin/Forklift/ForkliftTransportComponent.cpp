@@ -591,6 +591,23 @@ void UForkliftTransportComponent::Sync()
 	TSharedRef<FJsonObject> Payload = MakeShared<FJsonObject>();
 	Payload->SetStringField(TEXT("session"), Session);
 	Payload->SetStringField(TEXT("message"), Truck->NavigationStatus);
+	TSharedRef<FJsonObject> VehiclePosition = MakeShared<FJsonObject>();
+	VehiclePosition->SetNumberField(TEXT("x"), Truck->GetActorLocation().X);
+	VehiclePosition->SetNumberField(TEXT("y"), Truck->GetActorLocation().Y);
+	VehiclePosition->SetNumberField(TEXT("yaw_deg"), Truck->GetActorRotation().Yaw);
+	Payload->SetObjectField(TEXT("vehicle_world"), VehiclePosition);
+	TArray<TSharedPtr<FJsonValue>> WorldRoute;
+	const FVector2D MapPose = Truck->GetNavigationMapPose();
+	const float MapYaw = FMath::DegreesToRadians(Truck->GetActorRotation().Yaw) - Truck->GetNavigationMapHeading();
+	for (const FVector2D& Waypoint : Truck->GetNavigationRoute())
+	{
+		const FVector2D D = Waypoint - MapPose;
+		TSharedRef<FJsonObject> Point = MakeShared<FJsonObject>();
+		Point->SetNumberField(TEXT("x"), Truck->GetActorLocation().X + D.X * FMath::Cos(MapYaw) - D.Y * FMath::Sin(MapYaw));
+		Point->SetNumberField(TEXT("y"), Truck->GetActorLocation().Y + D.X * FMath::Sin(MapYaw) + D.Y * FMath::Cos(MapYaw));
+		WorldRoute.Add(MakeShared<FJsonValueObject>(Point));
+	}
+	Payload->SetArrayField(TEXT("route_world"), WorldRoute);
 	FString Loaded;
 	if (Truck->SupportedLoadActors.Num() == 1) Loaded = PalletId(Truck->SupportedLoadActors[0].Get());
 	Payload->SetStringField(TEXT("loaded"), Loaded);
@@ -599,6 +616,17 @@ void UForkliftTransportComponent::Sync()
 		!bChargeRequested && !IsChargingMotionLocked() && BatteryPercent > LowBatteryPercent && Truck->LiftCm >= 15.f && Truck->LiftCm <= 60.f &&
 		Truck->RackDropPhase == AAutomatedForklift::ERackDropPhase::Idle;
 	Payload->SetBoolField(TEXT("ready"), bReady);
+	FString ReadyReason;
+	if (Loaded.IsEmpty()) ReadyReason = TEXT("선택한 팔레트를 포크에 지지시켜야 합니다");
+	else if (Truck->IsAutoPickupMotionActive()) ReadyReason = TEXT("자동 집기 진행 중");
+	else if (Truck->IsNavigationActive() || Truck->PendingWorkStation != INDEX_NONE) ReadyReason = TEXT("다른 주행 작업 진행 중");
+	else if (Truck->TransportPhase != AAutomatedForklift::ETransportPhase::None || Truck->RackDropPhase != AAutomatedForklift::ERackDropPhase::Idle) ReadyReason = TEXT("인양·하역 또는 운반 높이 조정 중");
+	else if (bChargeRequested || IsChargingMotionLocked()) ReadyReason = TEXT("충전 작업 또는 충전 접점 해제 대기");
+	else if (BatteryPercent <= LowBatteryPercent) ReadyReason = TEXT("배터리 부족");
+	else if (Truck->LiftCm < 15.f || Truck->LiftCm > 60.f) ReadyReason = FString::Printf(TEXT("운반 높이 범위 15~60cm 대기: 현재 %.1fcm"), Truck->LiftCm);
+	else if (!bReady) ReadyReason = TEXT("작업 준비 상태 확인 중");
+	else ReadyReason = TEXT("운반 준비 완료");
+	Payload->SetStringField(TEXT("ready_reason"), ReadyReason);
 	Payload->SetStringField(TEXT("charge_ack"), LastChargeCommand);
 	Payload->SetStringField(TEXT("battery_test_ack"), LastBatteryTestCommand);
     if (!LastInboundCommand.IsEmpty())
@@ -737,6 +765,7 @@ void UForkliftTransportComponent::Sync()
 			Entry->SetStringField(TEXT("id"), SlotId);
 			Entry->SetBoolField(TEXT("occupied"), !Occupant.IsEmpty());
 			Entry->SetStringField(TEXT("pallet"), Occupant);
+			Entry->SetNumberField(TEXT("x"), Deck->GetCenter().X); Entry->SetNumberField(TEXT("y"), Deck->GetCenter().Y); Entry->SetNumberField(TEXT("z"), Deck->Max.Z);
 			Slots.Add(MakeShared<FJsonValueObject>(Entry));
 		}
     for (const TCHAR* AreaId : {TEXT("INBOUND"), TEXT("OUTBOUND")})
@@ -755,6 +784,7 @@ void UForkliftTransportComponent::Sync()
             TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
             Entry->SetStringField(TEXT("id"),Id); Entry->SetStringField(TEXT("kind"),FString(AreaId).ToLower());
             Entry->SetBoolField(TEXT("occupied"),!Occupant.IsEmpty()); Entry->SetBoolField(TEXT("blocked"),IsFloorBayBlocked(Position)); Entry->SetStringField(TEXT("pallet"),Occupant);
+			Entry->SetNumberField(TEXT("x"), Position.X); Entry->SetNumberField(TEXT("y"), Position.Y); Entry->SetNumberField(TEXT("z"), Position.Z);
             Slots.Add(MakeShared<FJsonValueObject>(Entry));
         }
 	Payload->SetArrayField(TEXT("slots"), Slots);
@@ -778,6 +808,7 @@ void UForkliftTransportComponent::Sync()
 	{
 		TSharedRef<FJsonObject> Entry = MakeShared<FJsonObject>();
 		Entry->SetStringField(TEXT("id"), PalletId(Pallet));
+		Entry->SetNumberField(TEXT("x"), Pallet->GetActorLocation().X); Entry->SetNumberField(TEXT("y"), Pallet->GetActorLocation().Y); Entry->SetNumberField(TEXT("z"), Pallet->GetActorLocation().Z);
         if (const APallet* Standard = Cast<APallet>(Pallet)) { Entry->SetBoolField(TEXT("has_cargo"), Standard->bHasCargo); Entry->SetNumberField(TEXT("mass_kg"), Standard->GetConfiguredMassKg()); }
 		Entry->SetStringField(TEXT("location"), Truck->IsSupportedPallet(Pallet) ? TEXT("지게차 적재") :
 			Locations.Contains(Pallet) ? Locations[Pallet] + (Locations[Pallet].StartsWith(TEXT("INBOUND")) ? TEXT(" / 입고 대기") : Locations[Pallet].StartsWith(TEXT("OUTBOUND")) ? TEXT(" / 출고 대기") : Locations[Pallet][0] <= TCHAR('C') ? TEXT(" / 원자재 보관") : TEXT(" / 완제품 보관")) : FindFactoryArea(Pallet->GetActorLocation()));
@@ -807,6 +838,8 @@ void UForkliftTransportComponent::Sync()
 			bRequestPending = false;
 			if (!bSucceeded || !Response.IsValid() || Response->GetResponseCode() != 200)
 			{
+				if (ConnectionStatus != TEXT("운반 서버 연결 대기 / 끊김"))
+					UE_LOG(LogTemp, Warning, TEXT("[TRANSPORT_SYNC] failed url=%s/api/sync success=%d HTTP=%d response=%s"), *ServerUrl, bSucceeded, Response.IsValid() ? Response->GetResponseCode() : 0, Response.IsValid() ? *Response->GetContentAsString().Left(300) : TEXT("no response"));
 				ConnectionStatus = TEXT("운반 서버 연결 대기 / 끊김");
 				if (Forklift.IsValid() && !JobId.IsEmpty() && !bJobTerminal)
 				{
@@ -837,6 +870,7 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 {
 	AAutomatedForklift* Truck = Forklift.Get();
 	if (!Truck || !Response.IsValid()) return;
+	if (!ConnectionStatus.StartsWith(TEXT("운반 서버 연결됨"))) UE_LOG(LogTemp, Log, TEXT("[TRANSPORT_SYNC] connected url=%s session=%s"), *ServerUrl, *Session);
 	ConnectionStatus = TEXT("운반 서버 연결됨 · ") + ServerUrl;
     const TSharedPtr<FJsonObject>* Inbound = nullptr;
     if (Response->TryGetObjectField(TEXT("inbound_command"), Inbound) && Inbound && Inbound->IsValid()) ApplyInbound(*Inbound);
@@ -930,6 +964,12 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	bDispatched = true;
 	bSawDrop = false;
 	Truck->GoToStation(Row, Slot);
-	JobStatus = TEXT("moving");
+	if (!Truck->IsNavigationActive() && Truck->PendingWorkStation == INDEX_NONE)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("[TRANSPORT_JOB] route rejected id=%s destination=%s reason=%s"), *Id, *Destination, *Truck->NavigationStatus);
+		FinishJob(false, Truck->NavigationStatus);
+		return;
+	}
+	JobStatus = Truck->IsNavigationActive() ? TEXT("moving") : TEXT("assigned");
 	UE_LOG(LogTemp, Log, TEXT("Transport job assigned: %s pallet=%s destination=%s"), *Id, *Pallet, *Destination);
 }
