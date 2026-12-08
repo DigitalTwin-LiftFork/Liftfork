@@ -33,6 +33,59 @@ class IdLogisticsTests(unittest.TestCase):
                 self.assertEqual(job['vehicle_id'], 1)
                 self.assertEqual(job['status'], 'assigned')
 
+    def test_outbound_preparation_remains_assigned_and_visible(self):
+        self.slot('A-01').update(occupied=True, pallet='P-071')
+        self.sync()
+        job = self.c.outbound({'source': 'A-01'})['id']
+        self.sync()
+        self.data['auto_reports'] = [dict(id=job, status='preparing_outbound', message='withdrawing')]
+        response = self.sync()
+        self.assertEqual(response['auto_jobs'][0]['status'], 'preparing_outbound')
+        self.assertEqual(next(j for j in self.c.state()['jobs'] if j['id'] == job)['status'], 'preparing_outbound')
+        self.assertEqual(self.c.state()['slots'][-2]['reserved_by'], job)
+
+    def test_loaded_outbound_failure_can_resume_same_vehicle(self):
+        self.slot('A-01').update(occupied=True, pallet='P-071')
+        self.sync()
+        job = self.c.outbound({'source': 'A-01'})['id']
+        self.sync()
+        self.data['auto_reports'] = [dict(id=job, status='failed')]
+        self.data['simulation']['fleet'][0].update(loaded='P-071', speed_cm_s=0, available_for_auto_job=False)
+        self.slot('A-01').update(occupied=False, pallet='')
+        self.sync()
+        del self.data['auto_reports']
+        resumed = self.c.defer_failed_pickup(job)['id']
+        work = next(j for j in self.sync()['auto_jobs'] if j['id'] == resumed)
+        self.assertEqual((work['vehicle_id'], work['status'], work['pallet']), (1, 'preparing_outbound', 'P-071'))
+
+    def test_inbound_and_outbound_alternate_when_both_wait(self):
+        self.data['battery'] = {'percent': 10}
+        self.slot('C-01').update(occupied=True, pallet='OUT-1')
+        self.sync()
+        first = self.receive(1)
+        second = self.receive(2)
+        out = self.c.outbound({'source': 'C-01'})
+        self.data['battery'] = {'percent': 100}
+        self.sync()
+        assigned = next(j for j in self.c.rows() if j['status'] == 'assigned')
+        self.assertEqual(assigned['pallet'], first['pallet'])
+        self.c.db.execute("UPDATE jobs SET status='completed' WHERE id=?", (assigned['id'],))
+        self.c.db.commit()
+        self.sync()
+        assigned = next(j for j in self.c.rows() if j['status'] == 'assigned')
+        self.assertEqual(assigned['id'], out['id'])
+        self.assertEqual(next(j for j in self.c.rows() if j['pallet'] == second['pallet'])['status'], 'queued')
+
+    def test_outbound_rejects_empty_or_stale_rack(self):
+        self.slot('A-01').update(occupied=True, pallet='P-071')
+        self.sync()
+        with self.assertRaises(ValueError):
+            self.c.outbound({'source': 'A-02'})
+        self.slot('A-01').update(occupied=False, pallet='')
+        self.sync()
+        with self.assertRaises(ValueError):
+            self.c.outbound({'pallet': 'P-071'})
+
     def sync(self):
         return self.c.sync(copy.deepcopy(self.data))
 
@@ -85,6 +138,14 @@ class IdLogisticsTests(unittest.TestCase):
             self.receive(1)
         self.assertEqual(len({j['destination'] for j in self.c.rows()}), 2)
         self.assertEqual(len(self.sync()['auto_jobs']), 1)
+
+    def test_inbound_chooses_lowest_available_unreserved_rack(self):
+        self.slot('A-01').update(occupied=True, pallet='existing')
+        self.data['slots'].reverse()
+        self.sync()
+        receipt = self.receive(1)
+        job = next(j for j in self.c.rows() if j['pallet'] == receipt['pallet'])
+        self.assertEqual(job['destination'], 'A-02')
 
     def test_three_vehicles_dispatch_inbound_and_outbound_without_overbooking(self):
         self.data['simulation']['fleet'] = [{'id': n, 'loaded': ''} for n in (1, 2, 3)]

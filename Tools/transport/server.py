@@ -10,7 +10,7 @@ from pathlib import Path
 from threading import RLock
 
 TERMINAL = {"completed", "failed", "cancelled", "interrupted"}
-ACTIVE = {"assigned", "picking", "moving", "unloading", "withdrawing"}
+ACTIVE = {"assigned", "picking", "preparing_outbound", "moving", "unloading", "withdrawing"}
 STAGES = ACTIVE | TERMINAL
 
 
@@ -44,7 +44,7 @@ class Coordinator:
             self.db.execute('ALTER TABLE receipts ADD COLUMN priority INTEGER NOT NULL DEFAULT 1')
         # A restarted server never silently re-dispatches a previously assigned job.
         self.db.execute("UPDATE jobs SET status='interrupted', message='서버 재시작 후 현장 확인 필요', updated=? "
-                        "WHERE status IN ('assigned','picking','moving','unloading','withdrawing')", (time.time(),))
+                        "WHERE status IN ('assigned','picking','preparing_outbound','moving','unloading','withdrawing')", (time.time(),))
         self.db.commit()
         self.snapshot = {}
         self.seen = 0.0
@@ -107,8 +107,21 @@ class Coordinator:
                 raise ValueError("해당 팔레트 또는 선반에 진행 중인 작업이 있습니다")
             job_id = uuid.uuid4().hex[:12]
             now = time.time()
-            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated) VALUES(?,?,?,'queued',?,?)",
-                            (job_id, pallet, destination, now, now))
+            # Preserve the existing loaded-pallet delivery path. A pallet still
+            # at an inbound bay or on a rack must instead enter the existing
+            # automatic pickup workflow; otherwise it waits forever for manual
+            # loading despite having a known source.
+            if self.snapshot.get('loaded') == pallet:
+                self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated) VALUES(?,?,?,'queued',?,?)",
+                                (job_id, pallet, destination, now, now))
+            else:
+                source = next((s for s in self.snapshot.get('slots', []) if s.get('pallet') == pallet and s.get('occupied') and s.get('kind') in (None, 'inbound')), None)
+                if source is None:
+                    self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated) VALUES(?,?,?,'queued',?,?)",
+                                    (job_id, pallet, destination, now, now))
+                else:
+                    self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) VALUES(?,?,?,'queued',?,?,'auto',?,0)",
+                                    (job_id, pallet, destination, now, now, source['id']))
             self.db.commit()
             return {"id": job_id}
 
@@ -235,7 +248,7 @@ class Coordinator:
                 continue
             row_letter = 'ABCDEF'[int(receipt['bay'].split('-')[1]) - 1]
             reserved = {j['destination'] for j in self.rows() if j['status'] not in TERMINAL}
-            destination = next((s['id'] for s in data.get('slots', [])
+            destination = next((s['id'] for s in sorted(data.get('slots', []), key=lambda slot: slot['id'])
                                 if s['id'].startswith(row_letter + '-') and not s.get('occupied')
                                 and not s.get('blocked') and s['id'] not in reserved), None)
             if destination:
@@ -271,6 +284,39 @@ class Coordinator:
                             (0 if resume else 1, time.time(), job_id))
             self.db.commit()
             return {'ok': True}
+
+    def defer_failed_pickup(self, job_id):
+        """Release an unloaded truck and keep its failed pickup paused for review."""
+        with self.lock:
+            row = self.db.execute("SELECT * FROM jobs WHERE id=? AND archived=0", (job_id,)).fetchone()
+            if not row or row['mode'] != 'auto' or row['status'] != 'failed':
+                raise ValueError('복구할 실패 자동 작업이 없습니다')
+            if not self.online() or row['session'] != self.snapshot.get('session'):
+                raise ValueError('현재 시뮬레이션 연결과 작업 상태를 확인하세요')
+            vehicle = next((v for v in self.snapshot.get('simulation', {}).get('fleet', []) if v.get('id') == row['vehicle_id']), None)
+            source = next((s for s in self.snapshot.get('slots', []) if s.get('id') == row['source']), None)
+            loaded = vehicle.get('loaded') if vehicle else None
+            if not vehicle or abs(vehicle.get('speed_cm_s', 0)) > 1 or (loaded and loaded != row['pallet']):
+                raise ValueError('차량 정지 상태와 적재 팔레트를 확인하세요')
+            if not loaded and not vehicle.get('available_for_auto_job', False):
+                raise ValueError('차량이 정지·대기 상태인지 확인하세요')
+            if not loaded and (not source or source.get('pallet') != row['pallet']):
+                raise ValueError('출발 위치에서 해당 팔레트를 확인할 수 없습니다')
+            if loaded and not row['destination'].startswith('OUTBOUND-'):
+                raise ValueError('적재된 차량의 이 목적지는 현장 확인이 필요합니다')
+            if any(j['pallet'] == row['pallet'] and j['status'] not in TERMINAL for j in self.rows()):
+                raise ValueError('해당 팔레트에 진행 중인 작업이 있습니다')
+            now = time.time()
+            new_id = uuid.uuid4().hex[:12]
+            self.db.execute("UPDATE jobs SET archived=1 WHERE id=?", (job_id,))
+            if loaded:
+                self.db.execute("INSERT INTO jobs(id,pallet,destination,status,session,created,updated,mode,source,vehicle_id,priority,message) VALUES(?,?,?,'preparing_outbound',?,?,?,'auto',?,?,0,?)",
+                                (new_id, row['pallet'], row['destination'], self.session, now, now, row['source'], row['vehicle_id'], '적재 상태 확인 후 출고 이동 재개 준비'))
+            else:
+                self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id,priority,pause_requested,message) VALUES(?,?,?,'queued',?,?,'auto',?,0,0,1,?)",
+                                (new_id, row['pallet'], row['destination'], now, now, row['source'], '실패 후 후순위 보류 · 현장 확인 후 재개'))
+            self.db.commit()
+            return {'ok': True, 'id': new_id}
 
     def control(self, data):
         with self.lock:
@@ -338,7 +384,7 @@ class Coordinator:
                 raise ValueError("이미 연결된 지게차 세션이 있습니다")
             if session != self.session:
                 self.db.execute("UPDATE jobs SET status='interrupted', message='시뮬레이션 재시작 후 현장 확인 필요', updated=? "
-                                "WHERE status IN ('assigned','picking','moving','unloading','withdrawing') AND session<>?",
+                                "WHERE status IN ('assigned','picking','preparing_outbound','moving','unloading','withdrawing') AND session<>?",
                                 (time.time(), session))
             if self.session and session != self.session:
                 self.charging_command = None
@@ -413,7 +459,15 @@ class Coordinator:
             vehicles = {v.get('id'): v for v in data.get('simulation', {}).get('fleet', [])}
             occupied_zones = set().union(*(self.traffic_zones(j['source'], j['destination'])
                                            for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE))
-            for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND status='queued' ORDER BY priority DESC, created, id"):
+            pending = list(self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND status='queued' ORDER BY priority DESC, created, id"))
+            last_row = self.db.execute("SELECT source,destination FROM jobs WHERE mode='auto' AND transport_started IS NOT NULL ORDER BY transport_started DESC, rowid DESC LIMIT 1").fetchone()
+            last_direction = ('outbound' if last_row['destination'].startswith('OUTBOUND-') else 'inbound') if last_row else None
+            while pending:
+                wanted = 'inbound' if last_direction == 'outbound' else 'outbound' if last_direction == 'inbound' else None
+                index = next((i for i, candidate in enumerate(pending)
+                              if not candidate['pause_requested'] and
+                              ('outbound' if candidate['destination'].startswith('OUTBOUND-') else 'inbound') == wanted), 0)
+                row = pending.pop(index)
                 if row['pause_requested']:
                     continue
                 job_zones = self.traffic_zones(row['source'], row['destination'])
@@ -427,11 +481,13 @@ class Coordinator:
                     ordered_ids = sorted((id for id in vehicles if id in (1, 2, 3)),
                                          key=lambda id: (id - next_vehicle) % 3)
                     vehicle_id = next((id for id in ordered_ids
-                                       if id not in busy and not vehicles[id].get('loaded') and (id != 1 or current is None)), None)
+                                       if id not in busy and not vehicles[id].get('loaded')
+                                       and vehicles[id].get('available_for_auto_job', True)
+                                       and (id != 1 or current is None)), None)
                     if vehicle_id is None:
                         break
                 vehicle = vehicles.get(vehicle_id)
-                if vehicle_id in busy or not vehicle or vehicle.get('loaded'):
+                if vehicle_id in busy or not vehicle or vehicle.get('loaded') or not vehicle.get('available_for_auto_job', True):
                     continue
                 if vehicle_id == 1 and current:
                     continue
@@ -443,8 +499,9 @@ class Coordinator:
                 self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=?,transport_started=?,vehicle_id=? WHERE id=?", (session, self.seen, self.seen, vehicle_id, row['id']))
                 busy.add(vehicle_id)
                 self.next_auto_vehicle_id = vehicle_id % 3 + 1
+                last_direction = 'outbound' if row['destination'].startswith('OUTBOUND-') else 'inbound'
                 occupied_zones.update(job_zones)
-            auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','moving','unloading','withdrawing')", (session,))]
+            auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','preparing_outbound','moving','unloading','withdrawing')", (session,))]
             self.db.commit()
             receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
             queued_work_waiting = self.db.execute("SELECT 1 FROM jobs WHERE mode='auto' AND status='queued' AND pause_requested=0 LIMIT 1").fetchone() is not None
@@ -499,6 +556,8 @@ class Handler(BaseHTTPRequestHandler):
                 result = self.server.coordinator.control(data)
             elif self.path == "/api/jobs":
                 result = self.server.coordinator.create(data)
+            elif self.path.startswith("/api/jobs/") and self.path.endswith("/defer"):
+                result = self.server.coordinator.defer_failed_pickup(self.path.split("/")[3])
             elif self.path.startswith("/api/jobs/") and self.path.endswith("/cancel"):
                 result = self.server.coordinator.cancel(self.path.split("/")[3])
             elif self.path.startswith("/api/jobs/") and self.path.endswith("/pause"):

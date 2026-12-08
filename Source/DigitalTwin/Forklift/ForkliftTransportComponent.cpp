@@ -604,15 +604,9 @@ void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Co
     Actor->Tags.Add(TEXT("TransportInbound"));
     Actor->FinishSpawning(Transform);
     InboundStatus = TEXT("spawned"); InboundMessage = Bay + TEXT(" 팔레트 ID 저장 완료 · 연결된 선반의 빈칸으로 자동 입고 대기");
-	// The server assigns the storage job on the next sync after acknowledging
-	// the spawned pallet. Begin its pickup route now to avoid an idle gap.
-	if (AAutomatedForklift* Truck = Forklift.Get(); Truck && !Truck->IsNavigationActive() &&
-		!Truck->HasSupportedPallet() && !Truck->IsEmergencyStopActive() && (JobId.IsEmpty() || bJobTerminal))
-	{
-		const UForkliftSlamComponent* Slam = Truck->FindComponentByClass<UForkliftSlamComponent>();
-		if (Slam && Slam->IsTrackingFresh(GetWorld()->GetTimeSeconds()))
-			Truck->StartNavigationToSelectedPallet(Actor, true);
-	}
+	// The scheduler assigns one vehicle and reserves the destination after the
+	// spawn acknowledgement. Starting the player here races that assignment and
+	// can send two vehicles to the same pallet.
     UE_LOG(LogTemp,Log,TEXT("Inbound spawned: %s bay=%s cargo=%.1fkg"),*Pallet,*Bay,Mass);
 }
 
@@ -736,6 +730,9 @@ void UForkliftTransportComponent::Sync()
         FString VehicleLoad;
         if (Vehicle->SupportedLoadActors.Num() == 1) VehicleLoad = PalletId(Vehicle->SupportedLoadActors[0].Get());
         Item->SetStringField(TEXT("loaded"), VehicleLoad);
+		const bool bManualMotion = Vehicle == Truck && (!FMath::IsNearlyZero(Vehicle->DriveInput) || !FMath::IsNearlyZero(Vehicle->SteerInput) || !FMath::IsNearlyZero(Vehicle->LiftInput) || !FMath::IsNearlyZero(Vehicle->ReachInput) || !FMath::IsNearlyZero(Vehicle->SideShiftInput));
+		const bool bPlayerNavigation = Vehicle == Truck && Vehicle->IsNavigationActive();
+		Item->SetBoolField(TEXT("available_for_auto_job"), VehicleLoad.IsEmpty() && !Vehicle->IsAutoPickupMotionActive() && !bPlayerNavigation && !bManualMotion && Vehicle->RackDropPhase == AAutomatedForklift::ERackDropPhase::Idle && Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::None && !Vehicle->IsEmergencyStopActive());
 		Item->SetNumberField(TEXT("speed_cm_s"), Vehicle->CurrentForwardSpeedCmPerSec);
 		Fleet.Add(MakeShared<FJsonValueObject>(Item));
 	}
@@ -1101,6 +1098,19 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
             if (!Work.Target.IsValid())
                 for (TActorIterator<AWoodPallet> It(GetWorld()); It; ++It)
                     if (PalletId(*It) == Work.Pallet) { Work.Target = *It; break; }
+            if (Job->GetStringField(TEXT("status")) == TEXT("preparing_outbound"))
+            {
+                AAutomatedForklift* Vehicle = Work.Vehicle.Get();
+                if (Vehicle && Work.Target.IsValid() && Vehicle->IsSupportedPallet(Work.Target.Get()))
+                {
+                    Work.Status = TEXT("preparing_outbound");
+                    Vehicle->bTransportHeightAdjusted = false;
+                    Vehicle->TransportPhase = AAutomatedForklift::ETransportPhase::Raise;
+                    Vehicle->TransportPhaseElapsed = 0.f;
+                    Work.Message = TEXT("적재 팔레트 확인: 출고 이동 재개 준비");
+                }
+                else { Work.Status = TEXT("failed"); Work.Message = TEXT("적재 팔레트 지지를 확인할 수 없어 재개 중단"); Work.bTerminal = true; }
+            }
             AutoJobs.Add(Id, MoveTemp(Work));
             Existing = AutoJobs.Find(Id);
         }
@@ -1237,6 +1247,8 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             const auto* PickupSlam = Vehicle->FindComponentByClass<UForkliftSlamComponent>();
             if (!PickupSlam || !PickupSlam->IsTrackingFresh(Now))
             { Work.Message = TEXT("출고 준비: LiDAR / SLAM 추적 대기"); continue; }
+            if (Now < Work.NextPickupRouteAttempt) continue;
+            Work.NextPickupRouteAttempt = Now + 3.f;
             if (!Vehicle->StartNavigationToSelectedPallet(Target, true))
             { Work.Message = TEXT("출고 접근 경로 재확인: ") + Vehicle->GetNavigationStatus(); continue; }
             Work.Status = TEXT("picking");
@@ -1337,7 +1349,9 @@ void UForkliftTransportComponent::UpdateAutoJobs()
                     Vehicle->RackDropPhase == AAutomatedForklift::ERackDropPhase::Stow ? TEXT("withdrawing") : TEXT("unloading");
                 Work.Message = Vehicle->GetNavigationStatus();
             }
-            else if (Work.Destination.StartsWith(TEXT("OUTBOUND-")) && Vehicle->TransportPhase != AAutomatedForklift::ETransportPhase::None)
+            else if (Work.Destination.StartsWith(TEXT("OUTBOUND-")) && !Vehicle->bNavigationEscapeBackOut &&
+                (Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::Lower ||
+                 Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::BackOut))
             {
                 Work.bStartedDrop = true;
                 Work.Status = Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::BackOut ? TEXT("withdrawing") : TEXT("unloading");

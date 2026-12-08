@@ -1116,7 +1116,9 @@ bool AAutomatedForklift::PlanNavigationRoute(FVector2D Start)
 		{
 			const FIntPoint C=Open[I];
 			const int32 DX = FMath::Abs(C.X - End.X), DY = FMath::Abs(C.Y - End.Y);
-			const float F = Cost[C] + FMath::Max(DX, DY) + .41421356f * FMath::Min(DX, DY);
+			// The rack-clearance penalty is a preference, not a reason to expand
+			// the entire warehouse before moving towards a distant pickup.
+			const float F = Cost[C] + 1.5f * (FMath::Max(DX, DY) + .41421356f * FMath::Min(DX, DY));
 			if (F<BestF) { BestF=F; Best=I; }
 		}
 		const FIntPoint Current=Open[Best]; Open.RemoveAtSwap(Best);
@@ -1184,14 +1186,14 @@ bool AAutomatedForklift::PlanNavigationRoute(FVector2D Start)
 					const double DX = FMath::Max3(Row.Min.X - WorldCell.X, 0.0, WorldCell.X - Row.Max.X);
 					const double DY = FMath::Max3(Row.Min.Y - WorldCell.Y, 0.0, WorldCell.Y - Row.Max.Y);
 					const double Clearance = FMath::Sqrt(DX * DX + DY * DY);
-						RackProximityCost = FMath::Max(RackProximityCost, 10.f * FMath::Clamp((650.f - Clearance) / 650.f, 0.f, 1.f));
+						RackProximityCost = FMath::Max(RackProximityCost, 1.f * FMath::Clamp((650.f - Clearance) / 650.f, 0.f, 1.f));
 				}
 				// Prefer the wide aisle while carrying a pallet. Actual collision
 				// clearance remains the hard gate; this extra margin is route cost.
 				if ((bIsLoaded || bNavigationPickupTask) &&
 					FVector2D::Distance(NavCentre(Next), NavigationGoal) > 500.f &&
 					!IsFactoryAisleClear(WorldStart + FVector(Offset.X, Offset.Y, 0.f), Radius + 140.f))
-					RackProximityCost += 30.f;
+					RackProximityCost += 3.f;
 			}
 			const float G = Cost[Current] + (bDiagonal ? 1.41421356f : 1.f) + RackProximityCost;
 			if (!Cost.Contains(Next)) { Open.Add(Next); Cost.Add(Next,G); Parent.Add(Next,Current); }
@@ -1657,8 +1659,7 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 		}
 	}
 	if (bNavigationGoalSet && (bPickupTurnCorridor || bPickupPrestageCorridor || bPickupStagingCorridor ||
-		(bRackApproachPrestage && FVector2D::Distance(Pose, NavigationGoal) < 120.f &&
-			(!bRackApproachCenterlineStage || RackHeadingError < FMath::DegreesToRadians(15.f))) ||
+		(bRackApproachPrestage && FVector2D::Distance(Pose, NavigationGoal) < 120.f) ||
 		(!bNavigationPickupTask && (FactoryServiceGoal.IsSet() ? FVector::Dist2D(GetActorLocation(), FactoryServiceGoal.GetValue()) < 1.5f : (bCarryingLoad && ActiveRackSlot != INDEX_NONE ? bLoadedRackArrival : FVector2D::Distance(Pose,NavigationGoal) < 70.f)))))
 	{
 		if (bRackApproachPrestage)
@@ -1679,6 +1680,8 @@ void AAutomatedForklift::UpdateNavigation(float Dt)
 			}
 			else
 			{
+				UE_LOG(LogTemp, Warning, TEXT("[RACK_CENTERLINE] reached waypoint; continue to measured rack alignment: world=%s yawError=%.1fdeg distance=%.1fcm"),
+					*GetActorLocation().ToString(), FMath::RadiansToDegrees(RackHeadingError), FVector2D::Distance(Pose, NavigationGoal));
 				bRackApproachPrestage = false;
 				bRackApproachCenterlineStage = false;
 				NavigationGoal = RackApproachFinalGoal;

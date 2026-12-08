@@ -730,6 +730,10 @@ private:
 	float InitialSearchYawStartDeg = 0.f, InitialSearchYawOffsetDeg = 0.f;
 	FVector DetectionBackoutStart = FVector::ZeroVector, DetectionBackoutForward = FVector::ForwardVector;
 	float DetectionBackoutTargetCm = 20.f;
+	FVector DetectionSearchOrigin = FVector::ZeroVector, DetectionSearchTargetAnchor = FVector::ZeroVector;
+	float DetectionSearchMaxRadiusCm = 600.f;
+	bool bDetectionSearchOriginValid = false, bDetectionSearchForward = false;
+	void BeginDetectionSearchMovement(int32 Retry);
 	FVector AutoInsertionStartLocation = FVector::ZeroVector;
 	FVector AutoInsertionStartForward = FVector::ForwardVector;
 	FVector AutoInsertionTargetStartLocation = FVector::ZeroVector;

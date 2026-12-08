@@ -933,6 +933,12 @@ void AAutomatedForklift::TogglePalletSensorDisplay()
 	// increment below this binary toggle, which turned 0 -> 2 and 1 -> 2 so the
 	// HUD could never return to its LiDAR/SLAM-only base view.
 	PalletSensorDisplayMode = PalletSensorDisplayMode == 0 ? 1 : 0;
+	if (PalletSensorDisplayMode != 0)
+	{
+		VisionDebugViewMode = 0;
+		LastVisionDebugViewStatus = FString::Printf(TEXT("V key: RGB Render Target source, capture cycle %d"), SensorFrameId);
+		bVisionDebugViewChangedByOInput = true;
+	}
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_SENSOR] V paired RGB+Depth preview=%s captureActive=%d"),
 		PalletSensorDisplayMode != 0 ? TEXT("ON") : TEXT("OFF"), bPalletSensorCaptureActive);
 }
@@ -2402,6 +2408,13 @@ void AAutomatedForklift::ToggleAutoPickup()
 	bDetectionBackoutReacquiringLockedTarget = false;
 	AutoPickupRecoveryBackoutAttempts = 0;
 	InitialOpeningSearchBackouts = 0; InitialSearchYawStartDeg = InitialSearchYawOffsetDeg = 0.f;
+	bDetectionSearchOriginValid = AutoPickupSelectedPallet.IsValid();
+	if (bDetectionSearchOriginValid)
+	{
+		DetectionSearchOrigin = GetActorLocation();
+		DetectionSearchTargetAnchor = AutoPickupSelectedPallet->GetActorLocation();
+		DetectionSearchMaxRadiusCm = FMath::Max(600.f, FVector::Dist2D(DetectionSearchOrigin, DetectionSearchTargetAnchor) + 100.f);
+	}
 	ClearAutomaticCommands();
 	LastAutoFailureReason.Reset(); LastAutoFailureSensorFrameId = -1; LastAutoFailureTime = -BIG_NUMBER;
 	bSavedLastValidVisionArtifact = bSavedFirstVisionFailureArtifact = false; LastSuccessfulVisionPixels.Reset();
@@ -3311,6 +3324,19 @@ void AAutomatedForklift::ProcessOpeningVision()
 }
 
 #endif
+void AAutomatedForklift::BeginDetectionSearchMovement(int32 Retry)
+{
+	if (!bDetectionSearchOriginValid || !AutoPickupSelectedPallet.IsValid()) { bDetectionBackoutActive = false; return; }
+	DetectionBackoutStart = GetActorLocation();
+	DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+	// Return only over ground already traversed while searching. Never advance
+	// closer to the pallet than the position where this search started.
+	const float Distance = FVector::Dist2D(DetectionBackoutStart, DetectionSearchTargetAnchor);
+	const float InitialDistance = FVector::Dist2D(DetectionSearchOrigin, DetectionSearchTargetAnchor);
+	bDetectionSearchForward = Retry % 5 >= 3 && Distance > InitialDistance + 10.f;
+	bDetectionBackoutActive = true;
+}
+
 #if 0 // duplicate pre-RGB-D auto-pickup/HUD/vision branch
 void AAutomatedForklift::ClearAutomaticCommands() { DriveInput = SteerInput = LiftInput = ReachInput = SideShiftInput = 0.f; }
 void AAutomatedForklift::SetAutoPickupState(EAutoPickupState NewState, const FString& Status)
@@ -3578,16 +3604,16 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			if (RecoveryAge >= TrackingRecoveryTimeoutSeconds || TotalRecoveryAge >= TrackingRecoveryTotalTimeoutSeconds)
 			{
 				UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] timeout attempt=%d target=%d sensor=%d analysis=%d elapsed=%.3f total=%.3f stable=%d lastValidAge=%.3f"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, RecoveryAge, TotalRecoveryAge, TrackingRecoveryStableFrames, LastTrackedOpeningTime > -BIG_NUMBER*.5f ? Now - LastTrackedOpeningTime : -1.f);
-				if (TotalRecoveryAge < TrackingRecoveryTotalTimeoutSeconds && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid() && LockedTargetId > 0)
+				if (AutoPickupRecoveryBackoutAttempts < 20 && AutoPickupSelectedPallet.IsValid() && LockedTargetId > 0)
 				{
 					++AutoPickupRecoveryBackoutAttempts;
-					TrackingRecoveryAccumulatedSeconds = TotalRecoveryAge;
+					TrackingRecoveryAccumulatedSeconds = 0.f;
 					TrackingRecoveryStartTime = -BIG_NUMBER;
 					TrackingRecoveryStableFrames = 0; TrackingRecoveryLastAnalysisFrame = -1; TrackingRecoveryRecentObservations = 0;
-					bDetectionBackoutAttempted = bDetectionBackoutActive = bDetectionBackoutReacquiringLockedTarget = true;
-					DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+					bDetectionBackoutAttempted = bDetectionBackoutReacquiringLockedTarget = true;
+					BeginDetectionSearchMovement(AutoPickupRecoveryBackoutAttempts);
 					OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
-					UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/2 max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, DetectionBackoutTargetCm);
+					UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/20 moving=%d max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, bDetectionBackoutActive, DetectionBackoutTargetCm);
 					SetAutoPickupState(EAutoPickupState::Detecting, TEXT("동일 목표 관측 상실 — 후방 확인 후 짧게 후진·재탐색"));
 					return;
 				}
@@ -3627,8 +3653,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				const FVector DepthPoint = DepthFrameCameraTransform.TransformPosition(FVector(D, 0.f, 0.f));
 				if (FMath::IsFinite(D) && D >= DepthMinimumCm && D <= 180.f && FBox(Centre-Extent-FVector(30.f), Centre+Extent+FVector(30.f)).IsInsideOrOn(DepthPoint))
 				{
-					bDetectionBackoutAttempted = bDetectionBackoutActive = true;
-					DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+					bDetectionBackoutAttempted = true; BeginDetectionSearchMovement(1); AutoPickupStateElapsed = 0.f;
 					TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
 					UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] start attempt=%d target=%s depth=%.1fcm capture=%d limit=%.1fcm"), AutoPickupAttemptId, *GetNameSafe(AutoPickupSelectedPallet.Get()), D, DepthFrameId, DetectionBackoutTargetCm);
 				}
@@ -3636,7 +3661,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		}
 		if (bDetectionBackoutActive)
 		{
-			const float Travel = FMath::Max(0.f, FVector::DotProduct(DetectionBackoutStart-GetActorLocation(), DetectionBackoutForward));
+			const float Travel = FMath::Max(0.f, FVector::DotProduct(GetActorLocation()-DetectionBackoutStart, DetectionBackoutForward) * (bDetectionSearchForward ? 1.f : -1.f));
 			if (TrackingRecoveryLastAnalysisFrame != LastVisionFrameNumber)
 			{
 				TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber;
@@ -3655,12 +3680,20 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				if (bFresh && Travel >= MinimumRecoveryTravel) { AutoPickupStatus = FString::Printf(TEXT("후진 일시 정지: 동일 목표 확인 %d/3"), TrackingRecoveryStableFrames); return; }
 				if (!NavigationSensor || !NavigationSensor->bScanEnabled || GetWorld()->GetTimeSeconds()-NavigationSensor->GetLatestScan().TimestampSeconds > NavigationSensor->GetScanTimeout() || DeltaSeconds > .15f)
 				{ AutoPickupStatus = TEXT("후진 탐색 대기: LiDAR 또는 프레임 갱신 필요"); if (AutoPickupStateElapsed > 8.f) CancelAutoPickup(TEXT("후진 탐색 중 LiDAR 또는 프레임 갱신 실패"), true); return; }
-				FHitResult Hit; const FVector ReverseDelta = -DetectionBackoutForward * FMath::Min(10.f, DetectionBackoutTargetCm-Travel);
-				bool bBlocked = SweepForkliftBody(ReverseDelta, TEXT("detection backout body"), Hit);
+				if (!AutoPickupSelectedPallet.IsValid() || FVector::Dist2D(AutoPickupSelectedPallet->GetActorLocation(), DetectionSearchTargetAnchor) > 10.f)
+				{ CancelAutoPickup(TEXT("재탐색 중 선택한 팔레트가 이동했거나 사라짐"), true); return; }
+				const float Sign = bDetectionSearchForward ? 1.f : -1.f;
+				const FVector Step = DetectionBackoutForward * Sign * FMath::Min(2.f, DetectionBackoutTargetCm-Travel);
+				const float NextRadius = FVector::Dist2D(GetActorLocation() + Step, DetectionSearchTargetAnchor);
+				const float InitialRadius = FVector::Dist2D(DetectionSearchOrigin, DetectionSearchTargetAnchor);
+				if (NextRadius > DetectionSearchMaxRadiusCm || (bDetectionSearchForward && NextRadius < InitialRadius - 1.f))
+				{ bDetectionBackoutActive = false; AutoPickupStateElapsed = 0.f; AutoPickupStatus = TEXT("재탐색 이동 범위 도달 — 위치 변경 후 재확인"); return; }
+				FHitResult Hit; const FVector ReverseDelta = Step;
+				bool bBlocked = SweepForkliftBody(ReverseDelta, TEXT("detection search body"), Hit);
 				for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), LeftForkCollision.Get(), RightForkCollision.Get()})
 					if (!bBlocked && Part) bBlocked = SweepForkliftPart(Part, ReverseDelta, TEXT("detection backout part"), Hit) || SweepForkPartAgainstFixedObstacle(Part, ReverseDelta, TEXT("detection backout fixed"), Hit);
 				if (bBlocked || AutoPickupStateElapsed > 8.f) { CancelAutoPickup(bBlocked ? TEXT("구멍 탐색 후진 중 장애물") : TEXT("구멍 탐색 후진 정체"), true); return; }
-				AutoDriveInput = -FMath::Min(8.f, (DetectionBackoutTargetCm-Travel)/FMath::Max(.001f, DeltaSeconds)) / FMath::Max(1.f, Motion.ReverseSpeedCmPerSec);
+				AutoDriveInput = Sign * FMath::Min(8.f, (DetectionBackoutTargetCm-Travel)/FMath::Max(.001f, DeltaSeconds)) / FMath::Max(1.f, bDetectionSearchForward ? Motion.ForwardSpeedCmPerSec : Motion.ReverseSpeedCmPerSec);
 				if (LockedTargetId == 0 && InitialOpeningSearchBackouts > 0)
 				{
 					const float Turned = FMath::FindDeltaAngleDegrees(InitialSearchYawStartDeg, GetActorRotation().Yaw);
@@ -3669,7 +3702,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 					if (FMath::Abs(RemainingYaw) > .15f && !WouldForkRotationHitFixedObstacle(YawRate * DeltaSeconds))
 						AutoSteerInput = YawRate / FMath::Max(1.f, Motion.SteeringRateDegPerSec);
 				}
-				AutoPickupStatus = FString::Printf(TEXT("구멍 시야 확보 후진 %.1f/%.1fcm"), Travel, DetectionBackoutTargetCm);
+				AutoPickupStatus = FString::Printf(TEXT("구멍 시야 확보 %s %.1f/%.1fcm (목표 반경 %.0fcm)"), bDetectionSearchForward ? TEXT("복귀") : TEXT("후진"), Travel, DetectionBackoutTargetCm, DetectionSearchMaxRadiusCm);
 				return;
 			}
 		}
@@ -3678,21 +3711,19 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		if (OpeningStableFrames >= 3) { LockedOpeningDetection = OpeningDetection; bPreApproachHeightAlignment = true; SetAutoPickupState(EAutoPickupState::Aligning, TEXT("안정 RGB-D 쌍 잠금 — 차체 정지 상태에서 포크 높이·좌우 사전 정렬")); bDetectionBackoutReacquiringLockedTarget = false; }
 		else if (AutoPickupStateElapsed > 5.f)
 		{
-			if (bDetectionBackoutReacquiringLockedTarget && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid())
+			if (bDetectionBackoutReacquiringLockedTarget && AutoPickupRecoveryBackoutAttempts < 20 && AutoPickupSelectedPallet.IsValid())
 			{
-				++AutoPickupRecoveryBackoutAttempts; bDetectionBackoutActive = true;
-				DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+				++AutoPickupRecoveryBackoutAttempts; BeginDetectionSearchMovement(AutoPickupRecoveryBackoutAttempts); AutoPickupStateElapsed = 0.f;
 				TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
-				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/2 max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, DetectionBackoutTargetCm);
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] recovery attempt=%d target=%d retry=%d/20 moving=%d max=%.1fcm"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, bDetectionBackoutActive, DetectionBackoutTargetCm);
 			}
-			else if (LockedTargetId == 0 && InitialOpeningSearchBackouts < 2 && AutoPickupSelectedPallet.IsValid())
+			else if (LockedTargetId == 0 && InitialOpeningSearchBackouts < 20)
 			{
-				++InitialOpeningSearchBackouts; bDetectionBackoutActive = bDetectionBackoutAttempted = true;
-				DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D(); AutoPickupStateElapsed = 0.f;
+				++InitialOpeningSearchBackouts; bDetectionBackoutAttempted = true; BeginDetectionSearchMovement(InitialOpeningSearchBackouts); AutoPickupStateElapsed = 0.f;
 				InitialSearchYawStartDeg = GetActorRotation().Yaw; InitialSearchYawOffsetDeg = InitialOpeningSearchBackouts == 1 ? 3.f : -6.f;
 				TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
 				OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
-				UE_LOG(LogTemp, Warning, TEXT("[R16HD_INITIAL_SEARCH] attempt=%d target=%s retry=%d/2 backout=%.1fcm yawOffset=%.1fdeg"), AutoPickupAttemptId, *GetNameSafe(AutoPickupSelectedPallet.Get()), InitialOpeningSearchBackouts, DetectionBackoutTargetCm, InitialSearchYawOffsetDeg);
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_INITIAL_SEARCH] attempt=%d target=%s retry=%d/20 moving=%d backout=%.1fcm yawOffset=%.1fdeg"), AutoPickupAttemptId, *GetNameSafe(AutoPickupSelectedPallet.Get()), InitialOpeningSearchBackouts, bDetectionBackoutActive, DetectionBackoutTargetCm, InitialSearchYawOffsetDeg);
 			}
 			else CancelAutoPickup(OpeningDetection.bValid && !OpeningDetection.bDepthValid ? TEXT("RGB 쌍은 있으나 유효한 SceneDepth가 없음 — 자동 제어 보류") : TEXT("후진 재탐색 후에도 유효한 두 삽입구를 찾지 못함"), true);
 		}
@@ -4175,8 +4206,8 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				{
 					if (ChassisTravel < FMath::Max(0.f, AutoInsertionInitialGapCm) && AutoPickupRecoveryBackoutAttempts < 2 && AutoPickupSelectedPallet.IsValid())
 					{
-						++AutoPickupRecoveryBackoutAttempts; bDetectionBackoutAttempted = bDetectionBackoutActive = bDetectionBackoutReacquiringLockedTarget = true;
-						DetectionBackoutStart = GetActorLocation(); DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+						++AutoPickupRecoveryBackoutAttempts; bDetectionBackoutAttempted = bDetectionBackoutReacquiringLockedTarget = true;
+						BeginDetectionSearchMovement(AutoPickupRecoveryBackoutAttempts);
 						TrackingRecoveryRecentObservations = 0; TrackingRecoveryLastAnalysisFrame = LastVisionFrameNumber; TrackingRecoveryStableFrames = 0;
 						OpeningStableFrames = 0; LastStableOpeningVisionFrame = -1;
 						UE_LOG(LogTemp, Warning, TEXT("[R16HD_DETECT_BACKOUT] insertion-conflict attempt=%d target=%d retry=%d/2 travel=%.2f entryGap=%.2f"), AutoPickupAttemptId, LockedTargetId, AutoPickupRecoveryBackoutAttempts, ChassisTravel, AutoInsertionInitialGapCm);
