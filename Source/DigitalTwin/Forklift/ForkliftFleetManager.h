@@ -90,4 +90,7 @@ private:
 	int32 NextFleetId = 0;
 	static constexpr int32 PatrolFleetSize = 3;
 	int32 ConfiguredWorkerCount = 2;
+	TWeakObjectPtr<AAutomatedForklift> StartupLead;
+	bool bStartupFleetReady = false;
+	float NextStartupDeployment = 0.f;
 };

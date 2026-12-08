@@ -21,6 +21,7 @@ AForkliftFleetManager::AForkliftFleetManager()
 
 void AForkliftFleetManager::RegisterForklift(AAutomatedForklift* Forklift)
 {
+	if (!StartupLead.IsValid() && IsValid(Forklift)) StartupLead = Forklift;
 	if (!IsValid(Forklift) || AllForklifts.Contains(Forklift)) return;
 	AllForklifts.Add(Forklift);
 	Forklift->SetFleetIdentity(NextFleetId++, this);
@@ -148,6 +149,7 @@ bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklif
 		NextFleetId = Total;
 	}
 	ConfiguredWorkerCount = Workers;
+	bStartupFleetReady = PatrolForklifts.Num() == 2;
 	Error = FString::Printf(TEXT("전체 차량 %d대 배치 완료"), Total);
 	LeadForklift->SetFleetOperationMessage(Error);
 	return true;
@@ -769,6 +771,15 @@ void AForkliftFleetManager::Tick(float DeltaSeconds)
 	Super::Tick(DeltaSeconds);
 	AllForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
 	PatrolForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
+	// BeginPlay order can leave floor collision unavailable during the first
+	// deployment. Retry automatically instead of requiring a monitor command.
+	if (!bStartupFleetReady && StartupLead.IsValid() && GetWorld()->GetTimeSeconds() >= NextStartupDeployment)
+	{
+		NextStartupDeployment = GetWorld()->GetTimeSeconds() + 1.f;
+		FString Result;
+		if (SetTotalVehicleCount(StartupLead.Get(), 3, Result))
+			UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Startup fleet ready: 3 total vehicles."));
+	}
 	if (bStagingPreparationPending)
 	{
 		AAutomatedForklift* Lead = StagingLeadForklift.Get();
