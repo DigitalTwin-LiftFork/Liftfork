@@ -901,6 +901,7 @@ private:
 
 	void ToggleSlamMapDebug();
 	void ToggleTrafficTestCart();
+	void ToggleLegacyTrafficTestCart();
 	void ToggleManualEmergencyStop();
 
 	void UpdateAutoPickup(float DeltaSeconds);

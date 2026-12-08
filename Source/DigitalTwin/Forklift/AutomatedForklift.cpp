@@ -2,6 +2,7 @@
 #include "Forklift/ForkliftTransportComponent.h"
 #include "Forklift/ForkliftPlayerController.h"
 #include "Forklift/FactoryTrafficTestCart.h"
+#include "Forklift/FactoryPedestrian.h"
 #include "Forklift/ForkliftSafetyZone.h"
 #include "Forklift/Pallet.h"
 #include "Forklift/WoodPallet.h"
@@ -656,6 +657,11 @@ void AAutomatedForklift::SetupPlayerInputComponent(UInputComponent* Input)
 }
 
 void AAutomatedForklift::ToggleTrafficTestCart()
+{
+	AFactoryPedestrian::ToggleWorkers(GetWorld());
+}
+
+void AAutomatedForklift::ToggleLegacyTrafficTestCart()
 {
 	if (IsValid(TrafficTestCart))
 	{
