@@ -447,7 +447,8 @@ class Coordinator:
             auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','moving','unloading','withdrawing')", (session,))]
             self.db.commit()
             receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
-            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command, "fleet_count_command": self.fleet_count_command, "control_command": self.control_command, "auto_jobs": auto_jobs, "auto_ack": auto_ack}
+            queued_work_waiting = self.db.execute("SELECT 1 FROM jobs WHERE mode='auto' AND status='queued' AND pause_requested=0 LIMIT 1").fetchone() is not None
+            return {"inbound_command": dict(receipt) if receipt else None, "job": dict(current) if current else None, "ack": report.get("id") if report else None, "charging_command": self.charging_command, "battery_test_command": self.battery_test_command, "fleet_count_command": self.fleet_count_command, "control_command": self.control_command, "auto_jobs": auto_jobs, "auto_ack": auto_ack, "queued_work_waiting": queued_work_waiting}
 
 
 class Handler(BaseHTTPRequestHandler):

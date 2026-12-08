@@ -112,6 +112,16 @@ class TransportTests(unittest.TestCase):
         self.data.update(ready=True, loaded='P-001')
         self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['job'])
 
+    def test_queued_auto_job_signals_charge_resumption(self):
+        self.c.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) "
+                          "VALUES('auto-charge','P-001','D-20','queued',0,0,'auto','A-01',0)")
+        self.c.db.commit()
+        self.data['battery'] = dict(percent=80, low_threshold=20, state='charging')
+        self.assertTrue(self.c.sync(copy.deepcopy(self.data))['queued_work_waiting'])
+        self.c.db.execute("UPDATE jobs SET pause_requested=1 WHERE id='auto-charge'")
+        self.c.db.commit()
+        self.assertFalse(self.c.sync(copy.deepcopy(self.data))['queued_work_waiting'])
+
     def test_low_battery_blocks_dispatch(self):
         self.job()
         self.data.update(ready=True, loaded='P-001', battery=dict(percent=19,low_threshold=20,state='idle'))

@@ -24,7 +24,7 @@ TArray<FDockCandidate> Connections(const FVector& Start, double StartYaw, const 
     const auto Add = [&](double T, double P, double Q, int L, int M, int N)
     {
         FDockCandidate Candidate;
-        Candidate.Cost = (T + P + Q) * Radius + (bReverse ? 50.f : 0.f);
+		Candidate.Cost = (T + P + Q) * Radius + (bReverse ? 700.f : 0.f) + (M != 0 ? 300.f : 0.f);
         FVector Position = Start;
         double Yaw = TravelYaw;
         Candidate.Points.Add({Position, static_cast<float>(StartYaw), static_cast<float>(Direction), false});
@@ -114,14 +114,49 @@ bool AAutomatedForklift::PlanDockingRoute()
         for (int I=0; I<=Count; ++I) Straight.Points.Add({FMath::Lerp(GetActorLocation(),Goal,static_cast<float>(I)/Count),static_cast<float>(GoalYaw),1.f,true});
         Straight.Cost=Delta.Size2D(); Candidates.Add(MoveTemp(Straight));
     }
-    const FVector Staging = Goal - Forward * 350.f;
+    for (float StagingDistance : {0.f, 150.f, 350.f})
     for (float RadiusScale : {1.2f,1.5f}) for (bool Reverse : {true,false})
     {
+        const FVector Staging = Goal - Forward * StagingDistance;
         TArray<FDockCandidate> Paths = Connections(GetActorLocation(), FMath::DegreesToRadians(GetActorRotation().Yaw), Staging, GoalYaw, Motion.AutoFrontTurningRadiusCm*RadiusScale,Reverse);
         for (FDockCandidate& Path : Paths)
         {
-            for (int I=1; I<=35; ++I) Path.Points.Add({Staging+Forward*(I*10.f),static_cast<float>(GoalYaw),1.f,true});
-            Path.Cost += 350.f; Candidates.Add(MoveTemp(Path));
+            if (StagingDistance == 0.f)
+            {
+                for (int32 I = FMath::Max(0, Path.Points.Num() - 11); I < Path.Points.Num(); ++I)
+                    Path.Points[I].bFinal = true;
+            }
+            else
+            {
+                const int32 Steps = FMath::RoundToInt(StagingDistance / 10.f);
+                for (int32 I = 1; I <= Steps; ++I)
+                    Path.Points.Add({Staging + Forward * (I * 10.f), static_cast<float>(GoalYaw), 1.f, true});
+                Path.Cost += StagingDistance;
+            }
+            Candidates.Add(MoveTemp(Path));
+        }
+    }
+    // A short reverse setup can clear a rack corner without driving a full
+    // forward loop around the outbound bay. Validate every reversed pose below.
+    for (float BackDistance : {100.f, 200.f, 300.f})
+    for (float RadiusScale : {1.2f, 1.5f})
+    {
+        const FVector Backed = GetActorLocation() - GetActorForwardVector() * BackDistance;
+        TArray<FDockCandidate> Paths = Connections(Backed, FMath::DegreesToRadians(GetActorRotation().Yaw),
+            Goal, GoalYaw, Motion.AutoFrontTurningRadiusCm * RadiusScale, false);
+        for (FDockCandidate& Path : Paths)
+        {
+            TArray<FDockSample> Setup;
+            const int32 Steps = FMath::RoundToInt(BackDistance / 10.f);
+            for (int32 I = 0; I <= Steps; ++I)
+                Setup.Add({GetActorLocation() - GetActorForwardVector() * (I * 10.f),
+                    static_cast<float>(FMath::DegreesToRadians(GetActorRotation().Yaw)), -1.f, false});
+            Setup.Append(Path.Points);
+            Path.Points = MoveTemp(Setup);
+            for (int32 I = FMath::Max(0, Path.Points.Num() - 11); I < Path.Points.Num(); ++I)
+                Path.Points[I].bFinal = true;
+            Path.Cost += BackDistance + 80.f;
+            Candidates.Add(MoveTemp(Path));
         }
     }
     Candidates.Sort([](const FDockCandidate& A,const FDockCandidate& B){ return A.Cost<B.Cost; });

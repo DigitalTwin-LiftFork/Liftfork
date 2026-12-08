@@ -129,12 +129,17 @@ void AForkliftSensorHUD::DrawHUD()
 			DrawRect(Color, MX + X - 3.f, MY + Y - 3.f, 6.f, 6.f);
 			DrawText(AAutomatedForklift::WorkStationLabel(Index), Color, MX + X + 5.f, MY + Y - 7.f, nullptr, .7f);
 		}
-		if (Forklift->HasNavigationGoal())
+		if (Forklift->IsNavigationActive() && Forklift->HasNavigationGoal())
 		{
 			const FVector2D D=(Forklift->GetNavigationGoal()-Pose)*Scale;
 			const float X=Size*.5f+D.Y, Y=Size*.5f-D.X;
 			if (X>=4 && Y>=4 && X<Size-4 && Y<Size-4)
-				DrawRect(FLinearColor(1.f,.2f,.8f),MX+X-4,MY+Y-4,8.f,8.f);
+			{
+				const bool bWaypoint = Forklift->IsNavigationPickupWaypoint();
+				const FLinearColor GoalColor = bWaypoint ? FLinearColor(.1f,.5f,1.f) : FLinearColor(1.f,.2f,.8f);
+				DrawRect(GoalColor, MX+X-4, MY+Y-4, 8.f, 8.f);
+				DrawText(bWaypoint ? TEXT("경유지") : TEXT("목표"), GoalColor, MX+X+6.f, MY+Y-7.f, nullptr, .65f);
+			}
 		}
 		const float CX = MX + Size * .5f, CY = MY + Size * .5f;
 		DrawRect(FLinearColor::Yellow, CX - 3.f, CY - 3.f, 6.f, 6.f);

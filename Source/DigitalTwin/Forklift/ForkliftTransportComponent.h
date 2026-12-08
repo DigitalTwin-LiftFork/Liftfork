@@ -22,7 +22,7 @@ public:
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="1")) float ChargePowerKW = 12.f;
 	UPROPERTY(EditAnywhere, Category="Charging station", meta=(ClampMin="30", ClampMax="195")) float ChargingReturnCruiseCmPerSec = 120.f;
 	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="5", ClampMax="40")) float LowBatteryPercent = 20.f;
-	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="50", ClampMax="100")) float ChargeTargetPercent = 90.f;
+	UPROPERTY(EditAnywhere, Category="Battery", meta=(ClampMin="50", ClampMax="100")) float ChargeTargetPercent = 100.f;
 	UPROPERTY(EditAnywhere, Category="Charging station") bool bChargerPowered = true;
 	UPROPERTY(EditAnywhere, Category="Charging station") bool bBmsChargeAllowed = true;
 	UPROPERTY(EditAnywhere, Category="Charging station") float BatteryTemperatureC = 25.f;
@@ -77,6 +77,7 @@ private:
 	FString LastBatteryTestCommand;
 	FString BatteryTestMessage = TEXT("잔량 감소 테스트 대기");
 	bool bChargeRequested = false, bAutoChargeSuppressed = false;
+	bool bQueuedWorkWaiting = false;
 	float ChargeRetryAt = 0.f;
 	FVector ChargingDock = FVector::ZeroVector;
 	float ContactDwellSeconds = 0.f, DisconnectSeconds = 0.f;

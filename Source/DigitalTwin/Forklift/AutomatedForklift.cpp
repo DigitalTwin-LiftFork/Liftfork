@@ -785,7 +785,7 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				// selected shelf. A normal driving lookahead sees its beam and
 				// repeatedly stops the truck before the load can be set down.
 				// The actual body, forks and carried load still sweep each step.
-				const float StaticLookAheadCm = RackDropPhase == ERackDropPhase::Insert
+				const float StaticLookAheadCm = (RackDropPhase == ERackDropPhase::Insert || AutoPickupState == EAutoPickupState::Inserting)
 					? 5.f : FMath::Max(SafetyStaticClearanceCm,
 						FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStaticClearanceCm);
 				for (const UBoxComponent* Part : SafetyParts)
@@ -821,7 +821,7 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 			{
 				SafetyInterlockStatus = FString::Printf(TEXT("정적 장애물 안전 정지: %s"), *GetNameSafe(BlockingStaticObstacle));
 				if (SafetyInterlockStatus != LastLoggedSafetyInterlockStatus)
-					UE_LOG(LogTemp, Warning, TEXT("[RACK_BLOCK] actor=%s label=%s at=%s truck=%s yaw=%.1f"), *GetNameSafe(BlockingStaticObstacle), *BlockingStaticObstacle->GetActorLabel(), *BlockingStaticObstacle->GetActorLocation().ToString(), *GetActorLocation().ToString(), GetActorRotation().Yaw);
+					UE_LOG(LogTemp, Warning, TEXT("[RACK_BLOCK] actor=%s at=%s truck=%s yaw=%.1f"), *GetNameSafe(BlockingStaticObstacle), *BlockingStaticObstacle->GetActorLocation().ToString(), *GetActorLocation().ToString(), GetActorRotation().Yaw);
 				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
 				RequestedSpeedCmPerSec = 0.f;
 			}
@@ -3969,7 +3969,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				AutoReachTargetCm = ReachCm;
 				AutoSideShiftInput = AutoLiftInput = AutoReachInput = 0.f;
 				UE_LOG(LogTemp, Warning, TEXT("[R16HD_RECOVERY] insertion attempt=%d target=%d sensor=%d analysis=%d time=%.3f tipToFront=%.2f travel=%.2f"), AutoPickupAttemptId, LockedTargetId, SensorFrameId, LastVisionFrameNumber, GetWorld()->GetTimeSeconds(), ChassisTipToFront, AutoRequiredForwardTravelCm);
-				SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("RGB-D aligned; validated straight path %.1fcm, up to 8cm/s, R/F held"), AutoRequiredForwardTravelCm));
+				SetAutoPickupState(EAutoPickupState::Inserting, FString::Printf(TEXT("RGB-D aligned; validated straight path %.1fcm, up to 12cm/s, R/F held"), AutoRequiredForwardTravelCm));
 				return;
 			}
 			AutoPickupStatus = TEXT("hold: fresh RGB-D required to validate the straight insertion path");
@@ -4196,9 +4196,9 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				AutoInsertionLastProgressTime = InsertionNow;
 			}
 		}
-		// Double the previous insertion command and its 4 cm/s cap; the ordinary
-		// drive path still applies load limits and collision sweeps.
-		const float EffectiveInsertDriveFraction = FMath::Min(4.f * FMath::Clamp(AutoInsertDriveFraction, .001f, .85f), 8.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec));
+		// The validated straight path still uses per-frame body, fork and load
+		// collision sweeps. Avoid a long apparent stop during the final 2.3 m.
+		const float EffectiveInsertDriveFraction = FMath::Min(6.f * FMath::Clamp(AutoInsertDriveFraction, .001f, .85f), 12.f / FMath::Max(1.f, Motion.ForwardSpeedCmPerSec));
 		const float RemainingTravelCm = FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel);
 		const float FinalStepFraction = RemainingTravelCm / FMath::Max(.001f, Motion.ForwardSpeedCmPerSec * DeltaSeconds);
 		AutoDriveInput = FMath::Min(EffectiveInsertDriveFraction, FinalStepFraction);

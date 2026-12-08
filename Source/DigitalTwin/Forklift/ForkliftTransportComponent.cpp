@@ -271,6 +271,11 @@ void UForkliftTransportComponent::UpdateBattery(float Dt)
 		DeliveredChargePowerKW = bChargeContactorClosed ? ChargePowerKW * Taper : 0.f;
 		BatteryPercent = FMath::Min(ChargeTargetPercent, BatteryPercent + DeliveredChargePowerKW * SimSeconds / (3600.f * FMath::Max(1.f, BatteryCapacityKWh)) * 100.f);
 		ChargeMessage = FString::Printf(TEXT("접점 충전 %s %.1fkW / %.0fA · %.1f%%"), BatteryPercent <= 80.f ? TEXT("CC") : TEXT("CV 근사"), DeliveredChargePowerKW, DeliveredChargePowerKW * 1000.f / 48.f, BatteryPercent);
+		if (BatteryPercent >= 80.f && bQueuedWorkWaiting)
+		{
+			BeginDisconnect(TEXT("80% 충전 완료: 대기 작업 재개"));
+			return;
+		}
 		if (BatteryPercent >= ChargeTargetPercent) BeginDisconnect(TEXT("목표 잔량 충전 완료"));
 		return;
 	}
@@ -527,6 +532,15 @@ void UForkliftTransportComponent::BuildFactoryAreas()
 				}
 				continue;
 			}
+			if (I == 1)
+			{
+				const float CellY = C.Y + 100.f;
+				for (float Side : {-1.f, 1.f})
+				{
+					Box(FVector(X + Side * 85.f, CellY, Floor + 2.f), FVector(5.f, 180.f, 2.f), Yellow);
+					Box(FVector(X, CellY + Side * 90.f, Floor + 2.f), FVector(170.f, 5.f, 2.f), Yellow);
+				}
+			}
 			Sign(FString::Printf(TEXT("%s-%02d"), *Area.Id, Bay + 1), FVector(X, C.Y + 320, Floor + 70), Area.Color, 24.f);
 		}
 		// Place equipment along the rear edge, away from the pallet approach.
@@ -669,6 +683,24 @@ void UForkliftTransportComponent::Sync()
 	Battery->SetNumberField(TEXT("dock_heading_error_deg"), FMath::Abs(FMath::FindDeltaAngleDegrees(Truck->GetActorRotation().Yaw, -90.f)));
 	Battery->SetNumberField(TEXT("low_threshold"), LowBatteryPercent);
 	Battery->SetNumberField(TEXT("target"), ChargeTargetPercent);
+	const auto ChargeEtaSeconds = [this](float TargetPercent)
+	{
+		const float Limit = FMath::Clamp(TargetPercent, BatteryPercent, 100.f);
+		const float Step = 0.1f;
+		float Seconds = 0.f;
+		for (float Percent = BatteryPercent; Percent < Limit; Percent += Step)
+		{
+			const float Next = FMath::Min(Percent + Step, Limit);
+			const float Middle = (Percent + Next) * .5f;
+			const float Taper = Middle <= 80.f ? 1.f : FMath::Clamp((100.f - Middle) / 20.f, .05f, 1.f);
+			Seconds += (Next - Percent) * 36.f * FMath::Max(1.f, BatteryCapacityKWh) /
+				(FMath::Max(.01f, ChargePowerKW) * Taper * FMath::Max(1.f, BatteryTimeScale));
+		}
+		return Seconds;
+	};
+	Battery->SetNumberField(TEXT("charge_eta_seconds"), ChargeEtaSeconds(ChargeTargetPercent));
+	Battery->SetNumberField(TEXT("resume_eta_seconds"), ChargeEtaSeconds(80.f));
+	Battery->SetBoolField(TEXT("queued_work_waiting"), bQueuedWorkWaiting);
 	Battery->SetNumberField(TEXT("time_scale"), BatteryTimeScale);
 	Battery->SetNumberField(TEXT("power_kw"), DeliveredChargePowerKW);
 	Battery->SetNumberField(TEXT("current_a"), DeliveredChargePowerKW * 1000.f / 48.f);
@@ -907,6 +939,7 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	AAutomatedForklift* Truck = Forklift.Get();
 	if (!Truck || !Response.IsValid()) return;
 	ConnectionStatus = TEXT("운반 서버 연결됨 · ") + ServerUrl;
+	Response->TryGetBoolField(TEXT("queued_work_waiting"), bQueuedWorkWaiting);
     const TSharedPtr<FJsonObject>* FleetCommand = nullptr;
     if (Response->TryGetObjectField(TEXT("fleet_count_command"), FleetCommand) && FleetCommand && FleetCommand->IsValid())
     {
@@ -1101,10 +1134,14 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
                         FVector Position;
                         if (FindFloorBay(Existing->Destination, Position))
                         {
-                            const FVector Offset = Vehicle->GetActorTransform().InverseTransformPosition(Existing->Target->GetActorLocation());
-                            FVector Goal = Position - FRotator(0, -90, 0).RotateVector(FVector(Offset.X, Offset.Y, 0));
-                            Goal.Z = Vehicle->GetActorLocation().Z;
-                            Vehicle->GoToServicePoint(Goal, true);
+                            Existing->Status = TEXT("preparing_outbound");
+                            Vehicle->bTransportHeightAdjusted = false;
+                            const bool bStillAtRack = FVector::Dist2D(Vehicle->GetActorLocation(), Vehicle->AutoInsertionStartLocation) < 300.f;
+                            Vehicle->TransportPhase = bStillAtRack ? AAutomatedForklift::ETransportPhase::PickupWithdraw : AAutomatedForklift::ETransportPhase::Raise;
+                            Vehicle->TransportPhaseElapsed = 0.f;
+                            Vehicle->TransportBackOutStart = Vehicle->GetActorLocation();
+                            Vehicle->TransportBackOutTargetCm = 220.f;
+                            Existing->Message = TEXT("출고 재개: 포크를 운반 높이로 내리는 중");
                         }
                     }
                     else
@@ -1112,9 +1149,9 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
                         const int32 Row = Existing->Destination[0] - TCHAR('A');
                         const int32 Slot = FCString::Atoi(*Existing->Destination.Mid(2)) - 1;
                         if (Row >= 0 && Row < 6 && Slot >= 0 && Slot < 36) Vehicle->GoToStation(Row, Slot);
+                        Existing->Status = TEXT("moving");
+                        Existing->Message = TEXT("일시 중단된 목적지 주행 재개");
                     }
-                    Existing->Status = TEXT("moving");
-                    Existing->Message = TEXT("일시 중단된 목적지 주행 재개");
                 }
                 else
                 {
@@ -1240,12 +1277,13 @@ void UForkliftTransportComponent::UpdateAutoJobs()
                     FVector Position;
                     if (!FindFloorBay(Work.Destination, Position) || IsFloorBayBlocked(Position, Target))
                     { Fail(TEXT("Outbound bay is blocked")); continue; }
-                    const FVector LoadOffset = Vehicle->GetActorTransform().InverseTransformPosition(Target->GetActorLocation());
-                    FVector Goal = Position - FRotator(0, -90, 0).RotateVector(FVector(LoadOffset.X, LoadOffset.Y, 0));
-                    Goal.Z = Vehicle->GetActorLocation().Z;
-                    Vehicle->GoToServicePoint(Goal, true);
-                    if (!Vehicle->IsNavigationActive()) { Fail(Vehicle->GetNavigationStatus()); continue; }
-                    Work.Status = TEXT("moving"); Work.Message = TEXT("Moving to outbound bay");
+                    Vehicle->bTransportHeightAdjusted = false;
+                    Vehicle->TransportPhase = AAutomatedForklift::ETransportPhase::PickupWithdraw;
+                    Vehicle->TransportPhaseElapsed = 0.f;
+                    Vehicle->TransportBackOutStart = Vehicle->GetActorLocation();
+                    Vehicle->TransportBackOutTargetCm = 220.f;
+                    Work.Status = TEXT("preparing_outbound");
+                    Work.Message = TEXT("팔레트 인양 완료: 선반에서 후진한 뒤 포크를 내리는 중");
                     Work.StageStarted = Now;
                     continue;
                 }
@@ -1262,6 +1300,32 @@ void UForkliftTransportComponent::UpdateAutoJobs()
 			else if (Vehicle->GetAutoPickupState() == EAutoPickupState::Stopped && !Vehicle->IsNavigationActive())
 				Fail(TEXT("팔레트 접근 주행 실패: ") + Vehicle->GetNavigationStatus());
             else Work.Message = Vehicle->GetNavigationStatus() + TEXT(" / ") + Vehicle->GetAutoPickupStatus();
+            continue;
+        }
+        if (Work.Status == TEXT("preparing_outbound"))
+        {
+            if (Vehicle->TransportPhase != AAutomatedForklift::ETransportPhase::None)
+            {
+                Work.Message = Vehicle->GetNavigationStatus();
+                continue;
+            }
+            if (!Vehicle->IsSupportedPallet(Target)) { Fail(TEXT("출고 준비 중 대상 팔레트 지지 상실: ") + Vehicle->GetNavigationStatus()); continue; }
+            if (!Vehicle->bTransportHeightAdjusted || Vehicle->LiftCm > 60.f)
+            {
+                Fail(TEXT("출고 전 포크 운반 높이 조절 실패: ") + Vehicle->GetNavigationStatus());
+                continue;
+            }
+            FVector Position;
+            if (!FindFloorBay(Work.Destination, Position) || IsFloorBayBlocked(Position, Target))
+            { Fail(TEXT("출고장 자리가 막혀 있습니다")); continue; }
+            const FVector LoadOffset = Vehicle->GetActorTransform().InverseTransformPosition(Target->GetActorLocation());
+            FVector Goal = Position - FRotator(0, -90, 0).RotateVector(FVector(LoadOffset.X, LoadOffset.Y, 0));
+            Goal.Z = Vehicle->GetActorLocation().Z;
+            Vehicle->GoToServicePoint(Goal, true);
+            if (!Vehicle->IsNavigationActive()) { Fail(Vehicle->GetNavigationStatus()); continue; }
+            Work.Status = TEXT("moving");
+            Work.Message = Vehicle->GetNavigationStatus();
+            Work.StageStarted = Now;
             continue;
         }
         if (Work.Status == TEXT("moving") || Work.Status == TEXT("unloading") || Work.Status == TEXT("withdrawing"))

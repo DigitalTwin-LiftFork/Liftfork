@@ -38,7 +38,7 @@ void ADigitalTwinGameMode::BeginPlay()
 	{
 		for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
 		{
-			if (It->GetActorLabel() != TEXT("Factory_Floor")) continue;
+			if (!It->GetName().StartsWith(TEXT("Factory_Floor"))) continue;
 			FVector Origin, Extent;
 			It->GetActorBounds(false, Origin, Extent);
 			const float FrontY = Origin.Y - Extent.Y + 1300.f;

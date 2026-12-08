@@ -525,6 +525,7 @@ public:
 	const TArray<FVector2D>& GetNavigationRoute() const { return NavigationRoute; }
 	bool HasNavigationGoal() const { return bNavigationGoalSet; }
 	FVector2D GetNavigationGoal() const { return NavigationGoal; }
+	bool IsNavigationPickupWaypoint() const { return bNavigationPickupTask && bNavigationPickupPrestage; }
 	FVector2D GetNavigationMapPose() const;
 	float GetNavigationMapHeading() const;
 
@@ -647,7 +648,7 @@ private:
 	float LastAppliedDriveInput = 0.f, LastAppliedSteerInput = 0.f, LastAppliedLiftInput = 0.f, LastAppliedReachInput = 0.f, LastAppliedSideShiftInput = 0.f;
 	float LiftCm = 0.f, ReachCm = 0.f, SideShiftCm = 0.f;
 	float TargetForwardSpeedCmPerSec = 0.f, CurrentForwardSpeedCmPerSec = 0.f, CurrentYawRateDegPerSec = 0.f, DriveDebugElapsed = 0.f;
-	enum class ETransportPhase : uint8 { None, Raise, Lower, Settle, Retract, BackOut };
+	enum class ETransportPhase : uint8 { None, PickupWithdraw, Raise, Lower, Settle, Retract, BackOut };
 	ETransportPhase TransportPhase = ETransportPhase::None;
 	bool bTransportHeightAdjusted = false;
 	bool bTransportPickupContactPending = false;
