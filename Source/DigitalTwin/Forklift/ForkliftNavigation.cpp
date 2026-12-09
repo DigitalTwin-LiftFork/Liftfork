@@ -234,7 +234,7 @@ void AAutomatedForklift::UpdateTransportAutomation(float Dt)
    else { bTransportUnloadWithdrawalComplete = bTransportUnloadGroundVerified; NavigationStatus = TEXT("팔레트 하역 완료: 포크 후퇴 및 2m 이탈"); if (TransportCoordinator && bTransportUnloadWithdrawalComplete) TransportCoordinator->FinishJob(true, NavigationStatus); }
    return;
   }
-  if (TransportPhaseElapsed > 15.f || (TransportPhaseElapsed > 1.f && FMath::Abs(CurrentForwardSpeedCmPerSec) < 2.f))
+  if (TransportPhaseElapsed > 15.f || (TransportPhaseElapsed > (bNavigationEscapeBackOut ? 2.5f : 1.f) && FMath::Abs(CurrentForwardSpeedCmPerSec) < 2.f))
   {
    TransportPhase = ETransportPhase::None;
    if (bNavigationEscapeBackOut)
@@ -286,6 +286,19 @@ void AAutomatedForklift::SetFleetIdentity(int32 InFleetId, AForkliftFleetManager
 	}
 }
 
+void AAutomatedForklift::SetFleetTaskRank(const FString& JobId, int32 Priority, double Created, int64 EnqueueOrder)
+{
+	FleetTaskRankJobId = JobId;
+	FleetTaskPriority = Priority;
+	FleetTaskCreated = Created;
+	FleetTaskEnqueueOrder = EnqueueOrder;
+}
+
+void AAutomatedForklift::ClearFleetTaskRank(const FString& JobId)
+{
+	if (FleetTaskRankJobId == JobId) FleetTaskRankJobId.Reset();
+}
+
 void AAutomatedForklift::SetFleetProtectedRegion(const FBox& Region, bool bEnabled)
 {
 	bFleetProtectedRegionActive = bEnabled && Region.IsValid;
@@ -294,7 +307,8 @@ void AAutomatedForklift::SetFleetProtectedRegion(const FBox& Region, bool bEnabl
 
 bool AAutomatedForklift::TryFleetDeadlockYield(const FString& Reason)
 {
-	return IsNavigationActive() && TryNavigationBackOut(Reason);
+	return IsNavigationActive() && !IsEmergencyStopActive() && !bImpactSafetyStopActive &&
+		!IsAutoPickupMotionActive() && RackDropPhase == ERackDropPhase::Idle && TryNavigationBackOut(Reason);
 }
 
 int32 AAutomatedForklift::GetDeployedFleetSize() const
@@ -1965,32 +1979,20 @@ FollowNavigationRoute:
 	const float ChargeCruise = FactoryServiceGoal.IsSet() && TransportCoordinator && !bBridgingScan && S->GetConfidence() >= .65f ?
 		FMath::Clamp(TransportCoordinator->ChargingReturnCruiseCmPerSec, 30.f, Motion.ForwardSpeedCmPerSec) : 0.f;
 	float Best=-BIG_NUMBER, BestSpeed=0.f, BestRate=0.f;
-	// Normal route travel must approach the pallet fork-first. Reverse is
-	// reserved for the separate, collision-checked recovery manoeuvre.
+	// A nearby goal behind the vehicle may be reached slowly in reverse. For
+	// longer trips, turn and travel forward; recovery and docking remain separate.
+	constexpr float NearbyReverseLimitCm = 200.f;
+	const bool bNearbyReverse = FVector2D::Distance(Pose, NavigationGoal) <= NearbyReverseLimitCm && Target.X < -20.f;
 	const float CruiseSpeed = !bBridgingScan && S->GetConfidence() >= .65f && Target.X > 200.f &&
 		FMath::Abs(Target.Y) < Target.X * .4f &&
 		FVector2D::Distance(Pose, NavigationGoal) > 400.f
 		? FMath::Min(120.f, Motion.ForwardSpeedCmPerSec) : 0.f;
-	// Immediately after a physical pickup the fork tips and load are inside
-	// the bay. A short, checked withdrawal creates room for a forward turn.
-	const bool bAllowLoadedWithdrawal = bCarryingLoad && !bNavigationPickupTask && ActiveWorkStation == INDEX_NONE &&
-		FVector::Dist2D(GetActorLocation(), AutoInsertionStartLocation) < 300.f && Target.X < -5.f;
-	const bool bAllowRackAlignment = bCarryingLoad && ActiveRackSlot != INDEX_NONE &&
-		FVector2D::Distance(Pose, NavigationGoal) < 200.f &&
-		FMath::Abs(FMath::UnwindRadians(RackApproach.Heading - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(8.f);
-	const FVector PickupLocal = bNavigationPickupTask && NavigationPickupTarget.IsValid()
-		? GetActorTransform().InverseTransformPosition(NavigationPickupTarget->GetActorLocation()) : FVector::ZeroVector;
-	const bool bAllowPickupReposition = bNavigationPickupTask && !bCarryingLoad &&
-		((FVector2D::Distance(Pose, NavigationGoal) < 500.f || Target.X < -100.f) &&
-		((PickupLocal.X > 220.f && PickupLocal.X < 1000.f) || Target.X < -100.f) &&
-		(FMath::Abs(Target.Y) > 80.f || Target.X < 0.f ||
-		FMath::Abs(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))) > FMath::DegreesToRadians(10.f)));
 	for (const int32 HorizonSteps : {25, 8})
 	{
-		for (float Speed:{-20.f, -4.f, -2.f, -.5f, -.25f, 0.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f, CruiseSpeed})
+		for (float Speed:{-15.f, -8.f, .25f, .5f, 1.f, 2.f, 4.f, 8.f, 15.f, ChargeCruise * .75f, ChargeCruise, (bBridgingScan || S->GetConfidence()<.45f) ? 15.f : 30.f, (bBridgingScan || S->GetConfidence()<.45f) ? 30.f : 60.f, CruiseSpeed})
 		for (float Steering : {-1.f, -.5f, 0.f, .5f, 1.f})
 		{
-			if (Speed == 0.f || (Speed < 0.f && !FactoryServiceGoal.IsSet() && !bAllowLoadedWithdrawal && !bAllowRackAlignment && !bAllowPickupReposition)) continue;
+			if (Speed == 0.f || (Speed < 0.f && !bNearbyReverse)) continue;
 			if (bNavigationPickupTask && FMath::Abs(Speed) < 8.f) continue;
 			if (FactoryServiceGoal.IsSet())
 			{
@@ -2026,7 +2028,7 @@ FollowNavigationRoute:
 			const float PivotPenalty=Speed==0.f ? 35.f : 0.f;
 			float FinalHeadingPenalty = 0.f;
 			if ((ActiveWorkStation != INDEX_NONE || bFleetPickupGoal) &&
-				(!bRackApproachPrestage || bRackApproachCenterlineStage) && FVector2D::Distance(Pose, NavigationGoal) < 300.f)
+				!bRackApproachPrestage && FVector2D::Distance(Pose, NavigationGoal) < 300.f)
 			{
 				const float DesiredHeading = bFleetPickupGoal
 					? FleetPickupHeadingWorldRadians - FMath::DegreesToRadians(GetActorRotation().Yaw) + HeadingNow
@@ -2049,32 +2051,23 @@ FollowNavigationRoute:
 				(bNavigationPickupTask && FVector2D::Distance(Pose, NavigationGoal) < 500.f && FMath::Abs(Target.Y) > 15.f ? 350.f : 30.f);
 			const bool bStraightAisle = Target.X > 100.f && FMath::Abs(Target.Y) < 40.f;
 			const float StraightPenalty = bStraightAisle ? .6f : .1f;
-			// A waypoint directly behind the loaded truck gives equal scores to
-			// both turning arcs. Break that tie toward the rack-side route rather
-			// than relying on the order of steering candidates in the loop.
-			float WrongTurnPenalty = 0.f;
-			if (bCarryingLoad && ActiveRackSlot != INDEX_NONE && Target.X < -50.f &&
-				FMath::Abs(Rate) > 1.f)
-			{
-				const FVector2D RackLocal = NavRotate(FVector2D(RackApproach.WorldPosition - GetActorLocation()),
-					-FMath::DegreesToRadians(GetActorRotation().Yaw));
-				if (FMath::Abs(RackLocal.Y) > 100.f && Rate * RackLocal.Y < 0.f)
-					WrongTurnPenalty = 60.f;
-			}
-            // For a waypoint off the front corner, prefer turning toward it;
-            // all candidate arcs still pass the same physical clearance test.
-            if (Target.X > 0.f && FMath::Abs(Target.Y) > 40.f && Rate * Target.Y < -1.f)
-                WrongTurnPenalty += 120.f;
 			const float Score=(Target.Size()-Remaining.Size())-Heading*HeadingWeight-
 				FMath::Abs(Rate)*StraightPenalty-
 				(bStraightAisle ? FMath::Abs(Rate-CurrentYawRateDegPerSec)*.2f : 0.f)-
-				WrongTurnPenalty-PivotPenalty-FinalHeadingPenalty;
+				PivotPenalty-FinalHeadingPenalty;
 			if (Score>Best) { Best=Score; BestSpeed=Speed; BestRate=Rate; }
 		}
 			if (Best != -BIG_NUMBER) break;
 	}
 	if (Best == -BIG_NUMBER)
 	{
+		if (bCarryingLoad && ActiveRackSlot != INDEX_NONE && Now - NavigationPickupDiagnosticTime >= 2.f)
+		{
+			NavigationPickupDiagnosticTime = Now;
+			UE_LOG(LogTemp, Warning, TEXT("[RACK_ROUTE] vehicle=%d station=%d slot=%d stage=%s reason=no-clear-motion goal=%.1f obstacles=%d scanAge=%.2f slamFresh=%d safety=%s"),
+				FleetId + 1, ActiveWorkStation, ActiveRackSlot, bRackApproachPrestage ? (bRackApproachCenterlineStage ? TEXT("centerline") : TEXT("prestage")) : TEXT("alignment"),
+				FVector2D::Distance(Pose, NavigationGoal), Obstacles.Num(), ScanAge, bTrackingFresh, *SafetyInterlockStatus);
+		}
 		const FString Reason = FString::Printf(TEXT("전진·회전 공간 부족 (%d개 근접 측정점, 적재 %s)"),
 			Obstacles.Num(), bCarryingLoad ? TEXT("감지") : TEXT("미감지"));
 		if (!TryNavigationBackOut(Reason)) BeginNavigationRecovery(Reason);
@@ -2138,6 +2131,14 @@ FollowNavigationRoute:
 		NavigationPickupDiagnosticTime = Now;
 		UE_LOG(LogTemp, Log, TEXT("[TARGET_NAV] target=%s distance=%.1f local=(%.1f,%.1f) headingError=%.1f speed=%.1f rate=%.1f"), *GetNameSafe(NavigationPickupTarget.Get()), FVector2D::Distance(Pose, NavigationGoal), Target.X, Target.Y,
 			FMath::RadiansToDegrees(FMath::UnwindRadians(NavigationPickupHeadingWorldRad - FMath::DegreesToRadians(GetActorRotation().Yaw))), BestSpeed, BestRate);
+	}
+	else if (bCarryingLoad && ActiveRackSlot != INDEX_NONE && Now - NavigationPickupDiagnosticTime >= 2.f)
+	{
+		NavigationPickupDiagnosticTime = Now;
+		UE_LOG(LogTemp, Log, TEXT("[RACK_ROUTE] vehicle=%d station=%d slot=%d stage=%s goal=%.1f local=(%.1f,%.1f) headingError=%.1f cmdSpeed=%.1f actualSpeed=%.1f yawRate=%.1f scanAge=%.2f slamFresh=%d safety=%s"),
+			FleetId + 1, ActiveWorkStation, ActiveRackSlot, bRackApproachPrestage ? (bRackApproachCenterlineStage ? TEXT("centerline") : TEXT("prestage")) : TEXT("alignment"),
+			FVector2D::Distance(Pose, NavigationGoal), Target.X, Target.Y, FMath::RadiansToDegrees(RackHeadingError),
+			BestSpeed, CurrentForwardSpeedCmPerSec, BestRate, ScanAge, bTrackingFresh, *SafetyInterlockStatus);
 	}
 	NavigationStatus=FString::Printf(TEXT("%s: %s %.0fcm/s / 조향 %.0f°/s"),bUsingFactoryOdometry ? TEXT("Factory 위치로 주행") : (bNavigationGoalIsManual ? TEXT("목표 주행") : TEXT("랜덤 순찰")),BestSpeed < 0.f ? TEXT("후진") : TEXT("전진"),FMath::Abs(BestSpeed),BestRate);
 }

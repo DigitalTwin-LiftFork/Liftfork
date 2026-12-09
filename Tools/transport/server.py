@@ -39,6 +39,7 @@ class Coordinator:
                                   ('deferred', 'INTEGER NOT NULL DEFAULT 0'),
                                   ('transport_started', 'REAL'),
                                   ('dispatch_order', 'INTEGER'),
+                                  ('request_order', 'INTEGER'),
                                   ('priority', 'INTEGER NOT NULL DEFAULT 1')]:
             if name not in columns:
                 self.db.execute(f'ALTER TABLE jobs ADD COLUMN {name} {declaration}')
@@ -182,6 +183,7 @@ class Coordinator:
 
     def create_auto(self, data):
         with self.lock:
+            priority = self.priority(data)
             if not self.online():
                 raise ValueError('Factory 플레이 연결을 먼저 확인하세요')
             source, destination = str(data.get('source', '')), str(data.get('destination', ''))
@@ -203,8 +205,8 @@ class Coordinator:
                     (j['mode'] == 'auto' and j['vehicle_id'] == vehicle_id)) for j in self.rows()):
                 raise ValueError('팔레트, 목적지 또는 차량에 진행 중인 작업이 있습니다')
             job_id, now = uuid.uuid4().hex[:12], time.time()
-            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id) VALUES(?,?,?,'queued',?,?,'auto',?,?)",
-                            (job_id, pallet, destination, now, now, source, vehicle_id))
+            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,created,updated,mode,source,vehicle_id,priority) VALUES(?,?,?,'queued',?,?,'auto',?,?,?)",
+                            (job_id, pallet, destination, now, now, source, vehicle_id, priority))
             self.db.commit()
             return {'id': job_id, 'pallet': pallet}
 
@@ -421,7 +423,7 @@ class Coordinator:
     def retry_failed_job(self, job_id):
         """Retry the same transport intent without deleting or moving cargo."""
         with self.lock:
-            row = self.db.execute("SELECT * FROM jobs WHERE id=? AND archived=0", (job_id,)).fetchone()
+            row = self.db.execute("SELECT rowid AS enqueue_order,* FROM jobs WHERE id=? AND archived=0", (job_id,)).fetchone()
             if not row or row['mode'] != 'auto' or row['status'] != 'failed':
                 raise ValueError('재시도할 실패 작업을 찾을 수 없습니다')
             if not self.online() or row['session'] != self.snapshot.get('session'):
@@ -445,9 +447,9 @@ class Coordinator:
             new_id, now = uuid.uuid4().hex[:12], time.time()
             status = 'resuming_loaded' if loaded else 'queued'
             self.db.execute('UPDATE jobs SET archived=1 WHERE id=?', (job_id,))
-            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,session,created,updated,mode,source,vehicle_id,priority,message) VALUES(?,?,?,?,?,?,?,'auto',?,?,?,?)",
+            self.db.execute("INSERT INTO jobs(id,pallet,destination,status,session,created,updated,mode,source,vehicle_id,priority,message,request_order) VALUES(?,?,?,?,?,?,?,'auto',?,?,?,?,?)",
                             (new_id, row['pallet'], row['destination'], status, self.session if loaded else None,
-                             now, now, row['source'], row['vehicle_id'], row['priority'], '동일 작업 재시도'))
+                             row['created'], now, row['source'], row['vehicle_id'], row['priority'], '동일 작업 재시도', row['request_order'] or row['enqueue_order']))
             self.db.commit()
             return {'ok': True, 'id': new_id, 'action': 'retry_loaded' if loaded else 'retry_pickup'}
 
@@ -609,7 +611,7 @@ class Coordinator:
                                 (status, str(auto_report.get('message', ''))[:500], self.seen, row['id']))
                 if status in TERMINAL:
                     auto_ack.append(row['id'])
-            current = self.db.execute("SELECT * FROM jobs WHERE mode='manual' AND session=? AND status IN "
+            current = self.db.execute("SELECT COALESCE(request_order,rowid) AS enqueue_order,* FROM jobs WHERE mode='manual' AND session=? AND status IN "
                                       "('assigned','moving','unloading','withdrawing') LIMIT 1", (session,)).fetchone()
             battery = data.get("battery", {})
             battery_available = battery.get("percent", 100) > battery.get("low_threshold", 20) and battery.get("state") not in {"waiting", "returning", "connecting", "charging", "disconnecting"}
@@ -621,7 +623,7 @@ class Coordinator:
                     if slot and not slot.get("occupied"):
                         self.db.execute("UPDATE jobs SET status='assigned',session=?,updated=?,transport_started=? WHERE id=?",
                                         (session, self.seen, self.seen, row["id"]))
-                        current = self.db.execute("SELECT * FROM jobs WHERE id=?", (row["id"],)).fetchone()
+                        current = self.db.execute("SELECT COALESCE(request_order,rowid) AS enqueue_order,* FROM jobs WHERE id=?", (row["id"],)).fetchone()
                         break
             self.queue_waiting_inbound(data)
             self.queue_inbound_storage(data)
@@ -632,7 +634,7 @@ class Coordinator:
             vehicles = {v.get('id'): v for v in data.get('simulation', {}).get('fleet', [])}
             occupied_zones = set().union(*(self.active_traffic_zones(j)
                                            for j in self.rows() if j['mode'] == 'auto' and j['status'] in ACTIVE))
-            pending = list(self.db.execute("SELECT rowid AS enqueue_order,* FROM jobs WHERE mode='auto' AND status='queued' ORDER BY priority DESC, created, rowid"))
+            pending = list(self.db.execute("SELECT COALESCE(request_order,rowid) AS enqueue_order,* FROM jobs WHERE mode='auto' AND status='queued' ORDER BY priority DESC, created, enqueue_order"))
             def wait_for(row, reason):
                 if row['message'] != reason:
                     self.db.execute('UPDATE jobs SET message=?,updated=? WHERE id=?', (reason, self.seen, row['id']))
@@ -683,7 +685,7 @@ class Coordinator:
                 busy.add(vehicle_id)
                 self.next_auto_vehicle_id = vehicle_id % 3 + 1
                 occupied_zones.update(job_zones)
-            auto_jobs = [dict(row) for row in self.db.execute("SELECT * FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','preparing_outbound','resuming_loaded','moving','unloading','withdrawing')", (session,))]
+            auto_jobs = [dict(row) for row in self.db.execute("SELECT COALESCE(request_order,rowid) AS enqueue_order,* FROM jobs WHERE mode='auto' AND session=? AND status IN ('assigned','picking','preparing_outbound','resuming_loaded','moving','unloading','withdrawing')", (session,))]
             self.db.commit()
             receipt = self.db.execute("SELECT * FROM receipts WHERE status='pending' AND session=? ORDER BY created LIMIT 1", (session,)).fetchone()
             queued_work_waiting = self.db.execute("SELECT 1 FROM jobs WHERE mode='auto' AND status='queued' AND pause_requested=0 LIMIT 1").fetchone() is not None

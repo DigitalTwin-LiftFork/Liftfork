@@ -394,6 +394,7 @@ void UForkliftTransportComponent::SetPalletIds()
 void UForkliftTransportComponent::FinishJob(bool bSuccess, const FString& Message)
 {
 	if (JobId.IsEmpty() || bJobTerminal) return;
+	if (AAutomatedForklift* Vehicle = Forklift.Get()) Vehicle->ClearFleetTaskRank(JobId);
 	JobStatus = bSuccess ? TEXT("completed") : TEXT("failed");
 	JobMessage = Message;
 	bJobTerminal = true;
@@ -1090,6 +1091,12 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
 	}
 	const FString Id = (*Job)->GetStringField(TEXT("id"));
 	if (!JobId.IsEmpty() && Id != JobId) return;
+	double ManualPriority = 0.0, ManualCreated = 0.0, ManualOrder = 0.0;
+	if ((*Job)->TryGetNumberField(TEXT("priority"), ManualPriority) && (*Job)->TryGetNumberField(TEXT("created"), ManualCreated))
+	{
+		(*Job)->TryGetNumberField(TEXT("enqueue_order"), ManualOrder);
+		Truck->SetFleetTaskRank(Id, static_cast<int32>(ManualPriority), ManualCreated, static_cast<int64>(ManualOrder));
+	}
 	if ((*Job)->GetIntegerField(TEXT("cancel_requested")) != 0)
 	{
 		JobId = Id;
@@ -1149,7 +1156,13 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
 {
     const TArray<TSharedPtr<FJsonValue>>* Acks = nullptr;
     if (Response->TryGetArrayField(TEXT("auto_ack"), Acks))
-        for (const TSharedPtr<FJsonValue>& Value : *Acks) AutoJobs.Remove(Value->AsString());
+        for (const TSharedPtr<FJsonValue>& Value : *Acks)
+        {
+            const FString Id = Value->AsString();
+            if (FAutoTransportJob* Work = AutoJobs.Find(Id))
+                if (AAutomatedForklift* Vehicle = Work->Vehicle.Get()) Vehicle->ClearFleetTaskRank(Id);
+            AutoJobs.Remove(Id);
+        }
     const TArray<TSharedPtr<FJsonValue>>* Jobs = nullptr;
     if (!Response->TryGetArrayField(TEXT("auto_jobs"), Jobs)) return;
     TSet<FString> Seen;
@@ -1228,6 +1241,13 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
         }
         if (Existing && !Existing->bTerminal)
         {
+            double Priority = 0.0, Created = 0.0, EnqueueOrder = 0.0;
+            if (Job->TryGetNumberField(TEXT("priority"), Priority) && Job->TryGetNumberField(TEXT("created"), Created))
+            {
+                Job->TryGetNumberField(TEXT("enqueue_order"), EnqueueOrder);
+                if (AAutomatedForklift* Vehicle = Existing->Vehicle.Get())
+                    Vehicle->SetFleetTaskRank(Id, static_cast<int32>(Priority), Created, static_cast<int64>(EnqueueOrder));
+            }
             double PauseValue = 0.0;
             Job->TryGetNumberField(TEXT("pause_requested"), PauseValue);
             const bool bPause = PauseValue != 0.0;
@@ -1282,7 +1302,7 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
         FAutoTransportJob& Work = Pair.Value;
         if (!Seen.Contains(Work.Id) && !Work.bTerminal)
         {
-            if (AAutomatedForklift* Vehicle = Work.Vehicle.Get()) Vehicle->StopFleetWork();
+            if (AAutomatedForklift* Vehicle = Work.Vehicle.Get()) { Vehicle->ClearFleetTaskRank(Work.Id); Vehicle->StopFleetWork(); }
             Work.Status = TEXT("failed"); Work.Message = TEXT("서버 작업 배정 해제"); Work.bTerminal = true;
         }
     }

@@ -803,27 +803,47 @@ void AForkliftFleetManager::UpdateDeadlockHandling(float DeltaSeconds)
 	for (int32 A = 0; A < AllForklifts.Num(); ++A)
 	{
 		AAutomatedForklift* First = AllForklifts[A];
-		if (!IsValid(First) || !First->IsNavigationActive()) continue;
+		if (!IsValid(First) || (!First->IsNavigationActive() && !First->IsFleetPickupActive())) continue;
 		for (int32 B = A + 1; B < AllForklifts.Num(); ++B)
 		{
 			AAutomatedForklift* Second = AllForklifts[B];
-			if (!IsValid(Second) || !Second->IsNavigationActive()) continue;
+			if (!IsValid(Second) || (!Second->IsNavigationActive() && !Second->IsFleetPickupActive())) continue;
 			const bool bFirstYielding = First->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지")) ||
 				First->SafetyInterlockStatus.Contains(TEXT("D-20 배송 통로 우선권"));
 			const bool bSecondYielding = Second->SafetyInterlockStatus.Contains(TEXT("통행 양보 정지")) ||
 				Second->SafetyInterlockStatus.Contains(TEXT("D-20 배송 통로 우선권"));
+			const bool bSameConflict = (bFirstYielding && First->SafetyInterlockStatus.Contains(Second->GetName())) ||
+				(bSecondYielding && Second->SafetyInterlockStatus.Contains(First->GetName()));
+			const bool bBothStopped = FMath::Abs(First->GetCurrentForwardSpeedCmPerSec()) < 2.f &&
+				FMath::Abs(Second->GetCurrentForwardSpeedCmPerSec()) < 2.f;
 			const bool bClose = FVector::DistSquared2D(First->GetActorLocation(), Second->GetActorLocation()) < FMath::Square(700.f);
 			const uint32 Low = static_cast<uint32>(FMath::Min(First->GetFleetId(), Second->GetFleetId()));
 			const uint32 High = static_cast<uint32>(FMath::Max(First->GetFleetId(), Second->GetFleetId()));
 			const uint64 PairKey = (static_cast<uint64>(Low) << 32) | High;
-			if (bClose && bFirstYielding && bSecondYielding)
+			if (bClose && bSameConflict && bBothStopped)
 			{
 				float& BlockedFor = BlockedPairSeconds.FindOrAdd(PairKey);
 				BlockedFor += DeltaSeconds;
 				if (BlockedFor >= 4.f)
 				{
-					// Only the higher ID yields, preventing both vehicles from reversing together.
-					AAutomatedForklift* Yielder = First->GetFleetId() > Second->GetFleetId() ? First : Second;
+					// Higher priority wins. For equal priority, the earlier request
+					// wins; rowid and finally fleet ID make exact ties deterministic.
+					const auto YieldsTo = [](const AAutomatedForklift* Left, const AAutomatedForklift* Right)
+					{
+						if (Left->HasFleetTaskRank() != Right->HasFleetTaskRank()) return !Left->HasFleetTaskRank();
+						if (Left->HasFleetTaskRank())
+						{
+							if (Left->GetFleetTaskPriority() != Right->GetFleetTaskPriority()) return Left->GetFleetTaskPriority() < Right->GetFleetTaskPriority();
+							if (Left->GetFleetTaskCreated() != Right->GetFleetTaskCreated()) return Left->GetFleetTaskCreated() > Right->GetFleetTaskCreated();
+							if (Left->GetFleetTaskEnqueueOrder() != Right->GetFleetTaskEnqueueOrder()) return Left->GetFleetTaskEnqueueOrder() > Right->GetFleetTaskEnqueueOrder();
+						}
+						return Left->GetFleetId() > Right->GetFleetId();
+					};
+					AAutomatedForklift* Yielder = YieldsTo(First, Second) ? First : Second;
+					AAutomatedForklift* Winner = Yielder == First ? Second : First;
+					UE_LOG(LogTemp, Warning, TEXT("[FLEET_YIELD] yield=F-%02d priority=%d created=%.6f order=%lld winner=F-%02d priority=%d created=%.6f order=%lld"),
+						Yielder->GetFleetId() + 1, Yielder->GetFleetTaskPriority(), Yielder->GetFleetTaskCreated(), Yielder->GetFleetTaskEnqueueOrder(),
+						Winner->GetFleetId() + 1, Winner->GetFleetTaskPriority(), Winner->GetFleetTaskCreated(), Winner->GetFleetTaskEnqueueOrder());
 					if (Yielder->TryFleetDeadlockYield(TEXT("다중 지게차 통로 교착 해소")))
 					{
 						BlockedPairSeconds.Remove(PairKey);

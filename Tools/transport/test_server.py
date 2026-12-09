@@ -515,12 +515,37 @@ class TransportTests(unittest.TestCase):
         self.data['auto_reports'] = [dict(id=job, status='failed', message='navigation stopped')]
         self.c.sync(copy.deepcopy(self.data))
         self.data.pop('auto_reports')
+        original_created = next(j for j in self.c.rows() if j['id'] == job)['created']
+        original_order = self.c.db.execute('SELECT rowid FROM jobs WHERE id=?', (job,)).fetchone()[0]
         result = self.c.retry_failed_job(job)
         self.assertEqual(result['action'], 'retry_pickup')
         self.assertNotIn(2, self.c.vehicle_resets)
         retried = next(j for j in self.c.sync(copy.deepcopy(self.data))['auto_jobs'] if j['id'] == result['id'])
         self.assertEqual((retried['pallet'], retried['source'], retried['destination'], retried['vehicle_id']),
                          ('P-001', 'A-01', 'D-20', 2))
+        self.assertEqual(retried['created'], original_created)
+        self.assertEqual(retried['enqueue_order'], original_order)
+
+    def test_active_jobs_include_priority_and_request_order(self):
+        self.data['slots'] = [dict(id='A-01', occupied=True, pallet='P-001'),
+                              dict(id='B-01', occupied=True, pallet='P-002'),
+                              dict(id='C-01', occupied=False, pallet=''),
+                              dict(id='D-01', occupied=False, pallet='')]
+        self.data['simulation'] = {'fleet': [dict(id=1, loaded=''), dict(id=2, loaded='')]}
+        self.c.sync(copy.deepcopy(self.data))
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id,priority) VALUES('earlier','P-001','A-01','C-01','queued',100,100,'auto',1,1)")
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id,priority) VALUES('later','P-002','B-01','D-01','queued',100,100,'auto',2,2)")
+        self.c.db.commit()
+        jobs = {j['id']: j for j in self.c.sync(copy.deepcopy(self.data))['auto_jobs']}
+        self.assertEqual((jobs['earlier']['priority'], jobs['later']['priority']), (1, 2))
+        self.assertEqual(jobs['earlier']['created'], jobs['later']['created'])
+        self.assertLess(jobs['earlier']['enqueue_order'], jobs['later']['enqueue_order'])
+
+    def test_auto_order_keeps_requested_priority(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2, 'priority': 2})['id']
+        assigned = next(j for j in self.c.sync(copy.deepcopy(self.data))['auto_jobs'] if j['id'] == job)
+        self.assertEqual(assigned['priority'], 2)
 
     def test_retry_failed_loaded_job_preserves_transport(self):
         self.auto_fixture()

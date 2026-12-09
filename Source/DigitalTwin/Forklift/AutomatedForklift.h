@@ -513,11 +513,18 @@ public:
 	void SetFleetOperationMessage(const FString& Message) { FleetOperationStatus = Message; }
 	void SetFleetProtectedRegion(const FBox& Region, bool bEnabled);
 	int32 GetFleetId() const { return FleetId; }
+	void SetFleetTaskRank(const FString& JobId, int32 Priority, double Created, int64 EnqueueOrder);
+	void ClearFleetTaskRank(const FString& JobId);
+	bool HasFleetTaskRank() const { return !FleetTaskRankJobId.IsEmpty(); }
+	int32 GetFleetTaskPriority() const { return FleetTaskPriority; }
+	double GetFleetTaskCreated() const { return FleetTaskCreated; }
+	int64 GetFleetTaskEnqueueOrder() const { return FleetTaskEnqueueOrder; }
 	bool IsEmergencyStopActive() const { return bManualEmergencyStopActive; }
 	const FString& GetSafetyInterlockStatus() const { return SafetyInterlockStatus; }
 	const FString& GetFleetOperationStatus() const { return FleetOperationStatus; }
 	int32 GetDeployedFleetSize() const;
 	bool TryFleetDeadlockYield(const FString& Reason);
+	bool IsFleetPickupActive() const { return IsAutoPickupMotionActive(); }
 	void ToggleFleetOperation();
 	void StopFleetWork();
 	const FString& GetNavigationStatus() const { return NavigationStatus; }
@@ -634,6 +641,10 @@ private:
 	float NavigationReplanTime = 0.f, NavigationProgressTime = 0.f;
 	FString NavigationStatus = TEXT("하단 랜덤 순찰 시작 버튼을 누르세요");
 	UPROPERTY(VisibleAnywhere, Category="Fleet") int32 FleetId = INDEX_NONE;
+	FString FleetTaskRankJobId;
+	int32 FleetTaskPriority = 0;
+	double FleetTaskCreated = 0.0;
+	int64 FleetTaskEnqueueOrder = 0;
 	UPROPERTY(VisibleAnywhere, Category="Fleet") FString FleetOperationStatus = TEXT("대기");
 	FBox FleetProtectedRegion{ForceInit};
 	bool bFleetProtectedRegionActive = false;

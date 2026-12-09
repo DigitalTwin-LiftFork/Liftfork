@@ -767,6 +767,20 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				{
 					AActor* Other = Overlap.GetActor();
 					if (!Other || Other == this || Cast<APallet>(Other) || Cast<AWoodPallet>(Other)) continue;
+					if (Cast<AAutomatedForklift>(Other))
+					{
+						// The safety envelope includes the current footprint as well as
+						// its forward extension. A truck wholly behind this part along
+						// the travel direction cannot block motion away from it.
+						FVector OtherCenter, OtherExtent;
+						Other->GetActorBounds(true, OtherCenter, OtherExtent);
+						const FVector PartExtentWorld = Part->Bounds.BoxExtent;
+						const FVector DirectionAbs = TravelDirection.GetAbs();
+						const float OtherRadius = FVector::DotProduct(OtherExtent, DirectionAbs);
+						const float PartRadius = FVector::DotProduct(PartExtentWorld, DirectionAbs);
+						if (FVector::DotProduct(OtherCenter - Part->GetComponentLocation(), TravelDirection) + OtherRadius < -PartRadius - 1.f)
+							continue;
+					}
 					BlockingTraffic = Other;
 					break;
 				}
