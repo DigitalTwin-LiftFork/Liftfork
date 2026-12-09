@@ -586,6 +586,7 @@ bool UForkliftTransportComponent::IsFloorBayBlocked(const FVector& Position, con
 void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Command)
 {
     const FString Id = Command->GetStringField(TEXT("id"));
+    if (CancelledInboundCommands.Contains(Id)) return;
     if (Id == LastInboundCommand) return;
     LastInboundCommand = Id;
     InboundStatus = TEXT("failed");
@@ -595,7 +596,15 @@ void UForkliftTransportComponent::ApplyInbound(const TSharedPtr<FJsonObject>& Co
     for (TActorIterator<APallet> It(GetWorld()); It; ++It)
         if (PalletId(*It) == Pallet) { InboundStatus = TEXT("spawned"); InboundMessage = TEXT("이미 생성된 입고 팔레트 확인"); return; }
     FVector Position;
-    if (!Bay.StartsWith(TEXT("INBOUND-")) || !FindFloorBay(Bay, Position) || !FMath::IsFinite(Mass) || Mass < 1 || Mass > 1000 || IsFloorBayBlocked(Position))
+    if (Bay.StartsWith(TEXT("INBOUND-")) && FindFloorBay(Bay, Position) && IsFloorBayBlocked(Position))
+    {
+        // The departing vehicle may still occupy the bay after the last sync.
+        // Keep the command pending and retry instead of spawning through it.
+        LastInboundCommand.Reset(); InboundStatus.Reset();
+        InboundMessage = TEXT("입고 자리의 차량·화물 이격 대기");
+        return;
+    }
+    if (!Bay.StartsWith(TEXT("INBOUND-")) || !FindFloorBay(Bay, Position) || !FMath::IsFinite(Mass) || Mass < 1 || Mass > 1000)
     { InboundMessage = TEXT("입고 생성 실패: 입고 자리의 팔레트·차량·장애물 또는 무게 확인"); return; }
     const FTransform Transform(FRotator(0,-90,0), Position);
     APallet* Actor = GetWorld()->SpawnActorDeferred<APallet>(APallet::StaticClass(), Transform, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
@@ -726,12 +735,16 @@ void UForkliftTransportComponent::Sync()
 		Item->SetBoolField(TEXT("player"), Vehicle == Truck);
 		Item->SetStringField(TEXT("navigation"), Vehicle->GetNavigationStatus());
 		Item->SetStringField(TEXT("safety"), Vehicle->GetSafetyInterlockStatus());
+		Item->SetBoolField(TEXT("emergency_stop"), Vehicle->IsEmergencyStopActive());
 		Item->SetStringField(TEXT("task"), Vehicle->GetFleetOperationStatus());
+		const UForkliftTransportComponent* VehicleTransport = Vehicle->FindComponentByClass<UForkliftTransportComponent>();
+		Item->SetStringField(TEXT("charging_state"), VehicleTransport ? VehicleTransport->GetChargingState() : TEXT("unknown"));
         FString VehicleLoad;
         if (Vehicle->SupportedLoadActors.Num() == 1) VehicleLoad = PalletId(Vehicle->SupportedLoadActors[0].Get());
         Item->SetStringField(TEXT("loaded"), VehicleLoad);
 		const bool bManualMotion = Vehicle == Truck && (!FMath::IsNearlyZero(Vehicle->DriveInput) || !FMath::IsNearlyZero(Vehicle->SteerInput) || !FMath::IsNearlyZero(Vehicle->LiftInput) || !FMath::IsNearlyZero(Vehicle->ReachInput) || !FMath::IsNearlyZero(Vehicle->SideShiftInput));
-		const bool bPlayerNavigation = Vehicle == Truck && Vehicle->IsNavigationActive();
+		const bool bPlayerNavigation = Vehicle->IsNavigationActive();
+		Item->SetBoolField(TEXT("working"), Vehicle->IsNavigationActive() || Vehicle->IsAutoPickupMotionActive() || Vehicle->RackDropPhase != AAutomatedForklift::ERackDropPhase::Idle || Vehicle->TransportPhase != AAutomatedForklift::ETransportPhase::None || bManualMotion);
 		Item->SetBoolField(TEXT("available_for_auto_job"), VehicleLoad.IsEmpty() && !Vehicle->IsAutoPickupMotionActive() && !bPlayerNavigation && !bManualMotion && Vehicle->RackDropPhase == AAutomatedForklift::ERackDropPhase::Idle && Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::None && !Vehicle->IsEmergencyStopActive());
 		Item->SetNumberField(TEXT("speed_cm_s"), Vehicle->CurrentForwardSpeedCmPerSec);
 		Fleet.Add(MakeShared<FJsonValueObject>(Item));
@@ -860,6 +873,8 @@ void UForkliftTransportComponent::Sync()
 	}
 	Payload->SetArrayField(TEXT("pallets"), Inventory);
     if (!FleetCountAck.IsEmpty()) Payload->SetStringField(TEXT("fleet_count_ack"), FleetCountAck);
+    if (!VehicleResetAck.IsEmpty()) Payload->SetStringField(TEXT("vehicle_reset_ack"), VehicleResetAck);
+    if (!InboundCancelAck.IsEmpty()) Payload->SetStringField(TEXT("inbound_cancel_ack"), InboundCancelAck);
     if (!ControlAck.IsEmpty()) Payload->SetStringField(TEXT("control_ack"), ControlAck);
     TArray<TSharedPtr<FJsonValue>> AutoReports;
     for (const TPair<FString, FAutoTransportJob>& Pair : AutoJobs)
@@ -955,6 +970,39 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
             }
         }
     }
+    const TSharedPtr<FJsonObject>* ResetCommand = nullptr;
+    if (Response->TryGetObjectField(TEXT("vehicle_reset"), ResetCommand) && ResetCommand && ResetCommand->IsValid())
+    {
+        const FString Id = (*ResetCommand)->GetStringField(TEXT("id"));
+        const int32 VehicleId = (*ResetCommand)->GetIntegerField(TEXT("vehicle_id"));
+        bool bReturnHome = false;
+        (*ResetCommand)->TryGetBoolField(TEXT("return_home"), bReturnHome);
+        if (Id != VehicleResetAck)
+            for (TActorIterator<AAutomatedForklift> It(GetWorld()); It; ++It)
+                if (It->GetFleetId() + 1 == VehicleId && !It->HasSupportedPallet() &&
+                    !It->IsEmergencyStopActive() && FMath::Abs(It->GetCurrentForwardSpeedCmPerSec()) <= 1.f)
+                {
+                    It->StopFleetWork();
+                    bool bResetReady = !bReturnHome;
+                    if (bReturnHome)
+                    {
+                        FVector Home;
+                        for (TActorIterator<AForkliftFleetManager> Manager(GetWorld()); Manager; ++Manager)
+                            if (Manager->GetParkingPosition(VehicleId - 1, Home))
+                            {
+                                if (FVector::Dist2D(It->GetActorLocation(), Home) < 20.f) bResetReady = true;
+                                else { It->GoToServicePoint(Home); bResetReady = It->IsNavigationActive(); }
+                                break;
+                            }
+                    }
+                    if (bResetReady)
+                    {
+                        VehicleResetAck = Id;
+                        UE_LOG(LogTemp, Warning, TEXT("[TRANSPORT_RESET] vehicle=%d reset accepted returnHome=%d"), VehicleId, bReturnHome);
+                    }
+                    break;
+                }
+    }
     ApplyAutoJobs(Response);
     const TSharedPtr<FJsonObject>* Control = nullptr;
     if (Response->TryGetObjectField(TEXT("control_command"), Control) && Control && Control->IsValid())
@@ -968,6 +1016,36 @@ void UForkliftTransportComponent::ApplyResponse(const TSharedPtr<FJsonObject>& R
             else if (Action == TEXT("pickup")) Truck->ToggleAutoPickup();
             else if (Action == TEXT("map")) Truck->ToggleSelectionMapInput();
             else if (Action == TEXT("fleet")) Truck->ToggleFleetOperation();
+        }
+    }
+    const TSharedPtr<FJsonObject>* InboundCancel = nullptr;
+    if (Response->TryGetObjectField(TEXT("inbound_cancel"), InboundCancel) && InboundCancel && InboundCancel->IsValid())
+    {
+        const FString CancelId = (*InboundCancel)->GetStringField(TEXT("id"));
+        const FString CancelPallet = (*InboundCancel)->GetStringField(TEXT("pallet"));
+        double RemovePhysical = 0;
+        (*InboundCancel)->TryGetNumberField(TEXT("remove_physical"), RemovePhysical);
+        bool bRemoved = true;
+        if (RemovePhysical > 0)
+        {
+            for (TActorIterator<APallet> It(GetWorld()); It; ++It)
+            {
+                APallet* Pallet = *It;
+                if (PalletId(Pallet) != CancelPallet) continue;
+                bool bSupported = false;
+                for (TActorIterator<AAutomatedForklift> Vehicle(GetWorld()); Vehicle; ++Vehicle)
+                    bSupported |= Vehicle->IsSupportedPallet(Pallet);
+                if (!Pallet->ActorHasTag(TEXT("TransportInbound")) || bSupported)
+                    bRemoved = false;
+                else
+                    bRemoved = Pallet->Destroy();
+                break;
+            }
+        }
+        if (bRemoved)
+        {
+            InboundCancelAck = CancelId;
+            CancelledInboundCommands.Add(CancelId);
         }
     }
     const TSharedPtr<FJsonObject>* Inbound = nullptr;
@@ -1098,6 +1176,33 @@ void UForkliftTransportComponent::ApplyAutoJobs(const TSharedPtr<FJsonObject>& R
             if (!Work.Target.IsValid())
                 for (TActorIterator<AWoodPallet> It(GetWorld()); It; ++It)
                     if (PalletId(*It) == Work.Pallet) { Work.Target = *It; break; }
+            if (Job->GetStringField(TEXT("status")) == TEXT("resuming_loaded"))
+            {
+                AAutomatedForklift* Vehicle = Work.Vehicle.Get();
+                if (!Vehicle || !Work.Target.IsValid() || !Vehicle->IsSupportedPallet(Work.Target.Get()))
+                {
+                    Work.Status = TEXT("failed"); Work.Message = TEXT("재시도 중 원래 팔레트의 실제 지지를 확인할 수 없음"); Work.bTerminal = true;
+                }
+                else if (Work.Destination.StartsWith(TEXT("OUTBOUND-")))
+                {
+                    Work.Status = TEXT("preparing_outbound");
+                    Vehicle->bTransportHeightAdjusted = false;
+                    const bool bNearRack = FVector::Dist2D(Vehicle->GetActorLocation(), Vehicle->AutoInsertionStartLocation) < 300.f;
+                    Vehicle->TransportPhase = bNearRack ? AAutomatedForklift::ETransportPhase::PickupWithdraw : AAutomatedForklift::ETransportPhase::Raise;
+                    Vehicle->TransportPhaseElapsed = 0.f;
+                    Vehicle->TransportBackOutStart = Vehicle->GetActorLocation();
+                    Vehicle->TransportBackOutTargetCm = 220.f;
+                    Work.Message = TEXT("적재 화물 확인: 출고 운반 재시도");
+                }
+                else
+                {
+                    const int32 Row = Work.Destination.IsEmpty() ? INDEX_NONE : Work.Destination[0] - TCHAR('A');
+                    const int32 Slot = FCString::Atoi(*Work.Destination.Mid(2)) - 1;
+                    if (Row < 0 || Row >= 6 || Slot < 0 || Slot >= 36)
+                    { Work.Status = TEXT("failed"); Work.Message = TEXT("재시도 목적지 오류"); Work.bTerminal = true; }
+                    else { Vehicle->GoToStation(Row, Slot); Work.Status = TEXT("moving"); Work.Message = TEXT("적재 화물 확인: 목적지 이동 재시도"); }
+                }
+            }
             if (Job->GetStringField(TEXT("status")) == TEXT("preparing_outbound"))
             {
                 AAutomatedForklift* Vehicle = Work.Vehicle.Get();
@@ -1202,7 +1307,10 @@ void UForkliftTransportComponent::UpdateAutoJobs()
         // A charge-pad-to-inbound pickup crosses the full factory floor.
         // Keep the local no-progress/recovery checks in navigation, but do not
         // cancel a progressing inbound job at the old four-minute blanket limit.
-        const float StageTimeoutSeconds = Work.Source.StartsWith(TEXT("INBOUND-")) && Work.Status == TEXT("picking") ? 420.f : 240.f;
+        // Allow the navigation controller's bounded recovery attempts to run
+        // before the transport layer declares the whole move failed.
+        const float StageTimeoutSeconds = Work.Status == TEXT("moving") ? 600.f :
+            (Work.Source.StartsWith(TEXT("INBOUND-")) && Work.Status == TEXT("picking") ? 420.f : 240.f);
         if (Now - Work.StageStarted > StageTimeoutSeconds) { Fail(TEXT("자동 운반 단계 시간 초과: ") + Vehicle->GetNavigationStatus()); continue; }
         if (Vehicle->IsEmergencyStopActive()) { Fail(TEXT("비상 정지 상태: 작업 중단")); continue; }
         if (Work.Status == TEXT("assigned"))
@@ -1351,6 +1459,8 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             }
             else if (Work.Destination.StartsWith(TEXT("OUTBOUND-")) && !Vehicle->bNavigationEscapeBackOut &&
                 (Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::Lower ||
+                 Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::Settle ||
+                 Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::Retract ||
                  Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::BackOut))
             {
                 Work.bStartedDrop = true;
@@ -1361,6 +1471,8 @@ void UForkliftTransportComponent::UpdateAutoJobs()
             {
                 if (Work.Destination.StartsWith(TEXT("OUTBOUND-")))
                 {
+                    if (!Vehicle->bTransportUnloadGroundVerified || !Vehicle->bTransportUnloadWithdrawalComplete)
+                    { Fail(TEXT("출고 실패: 팔레트 안착 또는 포크 이탈을 확인하지 못했습니다")); continue; }
                     FVector BayPosition;
                     if (!FindFloorBay(Work.Destination, BayPosition) || !Work.Target.IsValid() ||
                         FMath::Abs(Work.Target->GetActorLocation().X - BayPosition.X) > 140.f ||
@@ -1386,7 +1498,34 @@ void UForkliftTransportComponent::UpdateAutoJobs()
 			}
             else if (!Vehicle->IsNavigationActive() && !Vehicle->HasPendingWorkStation() &&
                 Vehicle->TransportPhase == AAutomatedForklift::ETransportPhase::None && Now - Work.StageStarted > 5.f)
-                Fail(TEXT("목적지 이동 중단: ") + Vehicle->GetNavigationStatus());
+            {
+                if (Work.Status == TEXT("moving") && !Work.bStartedDrop && Vehicle->IsSupportedPallet(Target) && Work.LoadedNavigationRetries < 3)
+                {
+                    ++Work.LoadedNavigationRetries;
+                    Work.StageStarted = Now;
+                    if (Work.Destination.StartsWith(TEXT("OUTBOUND-")))
+                    {
+                        FVector Bay;
+                        if (FindFloorBay(Work.Destination, Bay) && !IsFloorBayBlocked(Bay, Target))
+                        {
+                            const FVector Offset = Vehicle->GetActorTransform().InverseTransformPosition(Target->GetActorLocation());
+                            FVector Goal = Bay - FRotator(0, -90, 0).RotateVector(FVector(Offset.X, Offset.Y, 0));
+                            Goal.Z = Vehicle->GetActorLocation().Z;
+                            Vehicle->GoToServicePoint(Goal, true);
+                        }
+                    }
+                    else
+                    {
+                        const int32 Row = Work.Destination.IsEmpty() ? INDEX_NONE : Work.Destination[0] - TCHAR('A');
+                        const int32 Slot = FCString::Atoi(*Work.Destination.Mid(2)) - 1;
+                        if (Row >= 0 && Row < 6 && Slot >= 0 && Slot < 36) Vehicle->GoToStation(Row, Slot);
+                    }
+                    Work.Message = FString::Printf(TEXT("적재 확인 후 같은 목적지 재시도 %d/3: %s"), Work.LoadedNavigationRetries, *Vehicle->GetNavigationStatus());
+                    UE_LOG(LogTemp, Warning, TEXT("[TRANSPORT_RETRY] vehicle=%d job=%s attempt=%d destination=%s navigation=%d"),
+                        Vehicle->GetFleetId() + 1, *Work.Id, Work.LoadedNavigationRetries, *Work.Destination, Vehicle->IsNavigationActive());
+                }
+                else Fail(TEXT("목적지 이동 중단: ") + Vehicle->GetNavigationStatus());
+            }
             else { Work.MissingSupportSince = -1.f; Work.Message = Vehicle->GetNavigationStatus(); }
         }
     }

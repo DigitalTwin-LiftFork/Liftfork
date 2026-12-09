@@ -24,6 +24,25 @@ void AForkliftPlayerController::SetupInputComponent()
 	Super::SetupInputComponent();
 	InputComponent->BindKey(EKeys::LeftMouseButton, IE_Pressed, this, &AForkliftPlayerController::ClickAutoPickupButton);
 	InputComponent->BindKey(EKeys::LeftMouseButton, IE_Released, this, &AForkliftPlayerController::ReleaseSelectionMapPointer);
+	InputComponent->BindKey(EKeys::Left, IE_Pressed, this, &AForkliftPlayerController::PreviousForkliftView);
+	InputComponent->BindKey(EKeys::Right, IE_Pressed, this, &AForkliftPlayerController::NextForkliftView);
+}
+
+void AForkliftPlayerController::PreviousForkliftView() { CycleForkliftView(-1); }
+void AForkliftPlayerController::NextForkliftView() { CycleForkliftView(1); }
+void AForkliftPlayerController::CycleForkliftView(int32 Direction)
+{
+	if (!GetWorld()) return;
+	TArray<AAutomatedForklift*> Vehicles;
+	for (TActorIterator<AAutomatedForklift> It(GetWorld()); It; ++It)
+		if (It->GetFleetId() != INDEX_NONE) Vehicles.Add(*It);
+	Vehicles.Sort([](const AAutomatedForklift& A, const AAutomatedForklift& B) { return A.GetFleetId() < B.GetFleetId(); });
+	if (Vehicles.IsEmpty()) return;
+	int32 Current = Vehicles.IndexOfByKey(Cast<AAutomatedForklift>(GetViewTarget()));
+	if (Current == INDEX_NONE) Current = 0;
+	const int32 Next = (Current + Direction + Vehicles.Num()) % Vehicles.Num();
+	SetViewTargetWithBlend(Vehicles[Next], .25f);
+	UE_LOG(LogTemp, Log, TEXT("[FORKLIFT_VIEW] vehicle=%d (view only)"), Vehicles[Next]->GetFleetId() + 1);
 }
 
 FBox2D AForkliftPlayerController::SelectionMapRect(float Width, float Height)
@@ -156,6 +175,8 @@ void AForkliftPlayerController::ClickAutoPickupButton()
 	}
 	if (bHasMouse && AAutomatedForklift::SlamMapRect(ViewY).IsInside(FVector2D(MouseX,MouseY)))
 	{
+		// Viewing another truck does not transfer manual control.
+		if (GetViewTarget() != GetPawn()) return;
 		if (AAutomatedForklift* Forklift=Cast<AAutomatedForklift>(GetPawn()))
 		{
 			if (ActiveWoodPallet) CancelWoodPalletPlacement();

@@ -735,6 +735,7 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 			const FVector BodyExtent = BodyCollision->GetScaledBoxExtent();
 			const float Speed = FMath::Abs(CurrentForwardSpeedCmPerSec);
 			const float Brake = FMath::Max(1.f, FMath::Min(BrakeDecelerationCmPerSec2, GroundFrictionCoefficient * 980.f));
+			// Other vehicles and people can move toward us even while stopped.
 			const float LookAheadCm = FMath::Max(180.f,
 				FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStoppingMarginCm);
 			FCollisionObjectQueryParams ObjectTypes;
@@ -772,6 +773,8 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				if (BlockingTraffic) break;
 			}
 			AActor* BlockingStaticObstacle = nullptr;
+			FString BlockingStaticPart;
+			FVector BlockingStaticPoint = FVector::ZeroVector;
 			bool bEnteringFleetProtectedRegion = false;
 			if (FleetId > 0 && bFleetProtectedRegionActive)
 			{
@@ -785,9 +788,9 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 				// selected shelf. A normal driving lookahead sees its beam and
 				// repeatedly stops the truck before the load can be set down.
 				// The actual body, forks and carried load still sweep each step.
+				const float StaticMarginCm = FMath::Min(SafetyStaticClearanceCm, FMath::Max(15.f, Speed * .5f));
 				const float StaticLookAheadCm = (RackDropPhase == ERackDropPhase::Insert || AutoPickupState == EAutoPickupState::Inserting)
-					? 5.f : FMath::Max(SafetyStaticClearanceCm,
-						FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + SafetyStaticClearanceCm);
+					? 5.f : FMath::Square(Speed) / (2.f * Brake) + Speed * SafetyReactionTimeSeconds + StaticMarginCm;
 				for (const UBoxComponent* Part : SafetyParts)
 				{
 					if (!Part) continue;
@@ -801,6 +804,8 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 						continue;
 					if (StaticHit.bStartPenetrating && !IsMovementDeeperIntoInitialOverlap(StaticHit, SweepDelta)) continue;
 					BlockingStaticObstacle = StaticHit.GetActor();
+					BlockingStaticPart = Part->GetName();
+					BlockingStaticPoint = StaticHit.ImpactPoint;
 					break;
 				}
 			}
@@ -821,7 +826,7 @@ float AAutomatedForklift::ApplyFactorySafetyInterlocks(float RequestedSpeedCmPer
 			{
 				SafetyInterlockStatus = FString::Printf(TEXT("정적 장애물 안전 정지: %s"), *GetNameSafe(BlockingStaticObstacle));
 				if (SafetyInterlockStatus != LastLoggedSafetyInterlockStatus)
-					UE_LOG(LogTemp, Warning, TEXT("[RACK_BLOCK] actor=%s at=%s truck=%s yaw=%.1f"), *GetNameSafe(BlockingStaticObstacle), *BlockingStaticObstacle->GetActorLocation().ToString(), *GetActorLocation().ToString(), GetActorRotation().Yaw);
+					UE_LOG(LogTemp, Warning, TEXT("[RACK_BLOCK] vehicle=%d part=%s actor=%s hit=%s at=%s truck=%s yaw=%.1f direction=%.0f speed=%.1f"), FleetId + 1, *BlockingStaticPart, *GetNameSafe(BlockingStaticObstacle), *BlockingStaticPoint.ToString(), *BlockingStaticObstacle->GetActorLocation().ToString(), *GetActorLocation().ToString(), GetActorRotation().Yaw, DirectionSign, Speed);
 				SafetyClearPathHoldRemainingSeconds = SafetyClearPathHoldSeconds;
 				RequestedSpeedCmPerSec = 0.f;
 			}
@@ -916,9 +921,17 @@ void AAutomatedForklift::SideShift(float Value) { if (!FMath::IsNearlyZero(Value
 void AAutomatedForklift::BeginCameraOrbit() { bCameraOrbiting = true; }
 void AAutomatedForklift::EndCameraOrbit() { bCameraOrbiting = false; }
 void AAutomatedForklift::ResetCamera() { CameraPitchDeg = -24.f; CameraYawDeg = -35.f; CameraDistanceCm = 700.f; CameraBoom->SetRelativeRotation(FRotator(CameraPitchDeg, CameraYawDeg, 0.f)); CameraBoom->TargetArmLength = CameraDistanceCm; }
+static AAutomatedForklift* ViewedSensorInputTarget(AAutomatedForklift* Controlled)
+{
+	if (const APlayerController* Controller = Cast<APlayerController>(Controlled->GetController()))
+		if (AAutomatedForklift* Viewed = Cast<AAutomatedForklift>(Controller->GetViewTarget()); IsValid(Viewed)) return Viewed;
+	return Controlled;
+}
 void AAutomatedForklift::ToggleCollisionDebug()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->ToggleCollisionDebug(); return; }
 	bCollisionDebugVisible = !bCollisionDebugVisible;
+	if (NavigationSensor) NavigationSensor->bDebugVisible = bCollisionDebugVisible;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_COLLISION_FIX_V2] K ToggleCollisionDebug invoked: forklift=%s debugVisible=%d tickEnabled=%d"), *GetName(), bCollisionDebugVisible, IsActorTickEnabled());
 	if (GEngine) GEngine->AddOnScreenDebugMessage(reinterpret_cast<uint64>(this), 2.f, bCollisionDebugVisible ? FColor::Green : FColor::Silver,
 		bCollisionDebugVisible ? TEXT("Forklift collision debug: ON") : TEXT("Forklift collision debug: OFF"));
@@ -929,6 +942,7 @@ FString AAutomatedForklift::GetLastRgbCaptureSettings() const { return LastRgbCa
 
 void AAutomatedForklift::TogglePalletSensorDisplay()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->TogglePalletSensorDisplay(); return; }
 	// V owns one paired RGB+Depth preview.  A merge left a second 0/1/2 mode
 	// increment below this binary toggle, which turned 0 -> 2 and 1 -> 2 so the
 	// HUD could never return to its LiDAR/SLAM-only base view.
@@ -944,11 +958,13 @@ void AAutomatedForklift::TogglePalletSensorDisplay()
 }
 void AAutomatedForklift::TogglePalletSensorCapture()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->TogglePalletSensorCapture(); return; }
 	bPalletSensorCaptureActive = !bPalletSensorCaptureActive;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_SENSOR] N capture active=%d displayMode=%d"), bPalletSensorCaptureActive, PalletSensorDisplayMode);
 }
 void AAutomatedForklift::ToggleVisionDebugView()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->ToggleVisionDebugView(); return; }
 	const int32 PreviousMode = VisionDebugViewMode;
 	VisionDebugViewMode = (VisionDebugViewMode + 1) % 6;
 	bVisionDebugViewChangedByOInput = true;
@@ -970,6 +986,7 @@ FString AAutomatedForklift::GetVisionDebugViewName() const
 }
 void AAutomatedForklift::ToggleDepthDebugView()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->ToggleDepthDebugView(); return; }
 	DepthDebugViewMode = (DepthDebugViewMode + 1) % 4;
 	UE_LOG(LogTemp, Warning, TEXT("[R16HD_RGBD] U depth view=%d (0=close grey, 1=close colour, 2=wide grey, 3=wide colour)"), DepthDebugViewMode);
 }
@@ -1141,11 +1158,13 @@ void AAutomatedForklift::ToggleSensorOcclusionDiagnostic()
 }
 void AAutomatedForklift::ToggleLidarDebug()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->ToggleLidarDebug(); return; }
 	if (NavigationSensor) NavigationSensor->ToggleDebugVisible();
 }
 
 void AAutomatedForklift::ToggleSlamMapDebug()
 {
+	if (AAutomatedForklift* Viewed = ViewedSensorInputTarget(this); Viewed != this) { Viewed->ToggleSlamMapDebug(); return; }
 	if (SlamComponent) SlamComponent->ToggleMap();
 }
 
@@ -1183,7 +1202,11 @@ void AAutomatedForklift::RecordCollision(const TCHAR* Operation, UPrimitiveCompo
 			*WorldDelta.GetSafeNormal().ToString(), *Hit.ImpactPoint.ToString(), *Hit.ImpactNormal.ToString(), Hit.bBlockingHit, Hit.bStartPenetrating, Hit.Time);
 	}
 	const bool bSupportedLoadContact = IsSupportedPallet(Hit.GetActor()) || SourceComponent == ForkBackrestCollision;
-	if (bBlocked && !WorldDelta.IsNearlyZero() && !bSupportedLoadContact)
+	// A sweep that stops the requested motion before its first impact is an
+	// obstacle warning, not a measured impact. Keep blocking the move, but do
+	// not fabricate an impulse or cancel an otherwise recoverable pickup.
+	const bool bActualContact = Hit.bStartPenetrating || Hit.Time <= KINDA_SMALL_NUMBER;
+	if (bBlocked && bActualContact && !WorldDelta.IsNearlyZero() && !bSupportedLoadContact)
 	{
 		const FVector ContactNormal = !Hit.ImpactNormal.IsNearlyZero() ? Hit.ImpactNormal.GetSafeNormal() : Hit.Normal.GetSafeNormal();
 		const FVector SweepVelocity = WorldDelta / FMath::Max(.001f, CollisionMeasureDeltaSeconds);
@@ -1252,9 +1275,8 @@ bool AAutomatedForklift::SweepForkliftPart(UBoxComponent* Component, const FVect
 	FCollisionQueryParams Params(SCENE_QUERY_STAT(ForkliftPartSweep), false, this);
 	// A supported load travels through Chaos contacts with the physical backrest.
 	// Do not treat that same load as a stationary world obstacle on every frame.
-	if (Component == ForkBackrestCollision)
-		for (const TWeakObjectPtr<AActor>& Load : SupportedLoadActors)
-			if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
+	for (const TWeakObjectPtr<AActor>& Load : SupportedLoadActors)
+		if (Load.IsValid()) Params.AddIgnoredActor(Load.Get());
 	if (ExtraIgnoredActor) Params.AddIgnoredActor(ExtraIgnoredActor);
 	if (!GetWorld()->SweepSingleByChannel(OutHit, Component->GetComponentLocation(), Component->GetComponentLocation() + WorldDelta,
 		Component->GetComponentQuat(), ECC_WorldDynamic, FCollisionShape::MakeBox(Component->GetScaledBoxExtent()), Params) || !OutHit.bBlockingHit) return false;
@@ -2413,7 +2435,7 @@ void AAutomatedForklift::ToggleAutoPickup()
 	{
 		DetectionSearchOrigin = GetActorLocation();
 		DetectionSearchTargetAnchor = AutoPickupSelectedPallet->GetActorLocation();
-		DetectionSearchMaxRadiusCm = FMath::Max(600.f, FVector::Dist2D(DetectionSearchOrigin, DetectionSearchTargetAnchor) + 100.f);
+		DetectionSearchMaxRadiusCm = FMath::Max(1800.f, FVector::Dist2D(DetectionSearchOrigin, DetectionSearchTargetAnchor) + 1200.f);
 	}
 	ClearAutomaticCommands();
 	LastAutoFailureReason.Reset(); LastAutoFailureSensorFrameId = -1; LastAutoFailureTime = -BIG_NUMBER;
@@ -3329,6 +3351,7 @@ void AAutomatedForklift::BeginDetectionSearchMovement(int32 Retry)
 	if (!bDetectionSearchOriginValid || !AutoPickupSelectedPallet.IsValid()) { bDetectionBackoutActive = false; return; }
 	DetectionBackoutStart = GetActorLocation();
 	DetectionBackoutForward = GetActorForwardVector().GetSafeNormal2D();
+	DetectionBackoutTargetCm = FMath::Clamp(40.f + 10.f * Retry, 40.f, 120.f);
 	// Return only over ground already traversed while searching. Never advance
 	// closer to the pallet than the position where this search started.
 	const float Distance = FVector::Dist2D(DetectionBackoutStart, DetectionSearchTargetAnchor);
@@ -3692,7 +3715,8 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				bool bBlocked = SweepForkliftBody(ReverseDelta, TEXT("detection search body"), Hit);
 				for (UBoxComponent* Part : {LeftSupportLegCollision.Get(), RightSupportLegCollision.Get(), LeftMastRailCollision.Get(), RightMastRailCollision.Get(), MastTopCrossbarCollision.Get(), LeftForkCollision.Get(), RightForkCollision.Get()})
 					if (!bBlocked && Part) bBlocked = SweepForkliftPart(Part, ReverseDelta, TEXT("detection backout part"), Hit) || SweepForkPartAgainstFixedObstacle(Part, ReverseDelta, TEXT("detection backout fixed"), Hit);
-				if (bBlocked || AutoPickupStateElapsed > 8.f) { CancelAutoPickup(bBlocked ? TEXT("구멍 탐색 후진 중 장애물") : TEXT("구멍 탐색 후진 정체"), true); return; }
+				const float SearchMoveTimeout = DetectionBackoutTargetCm / 8.f + 5.f;
+				if (bBlocked || AutoPickupStateElapsed > SearchMoveTimeout) { CancelAutoPickup(bBlocked ? TEXT("구멍 탐색 후진 중 장애물") : TEXT("구멍 탐색 후진 정체"), true); return; }
 				AutoDriveInput = Sign * FMath::Min(8.f, (DetectionBackoutTargetCm-Travel)/FMath::Max(.001f, DeltaSeconds)) / FMath::Max(1.f, bDetectionSearchForward ? Motion.ForwardSpeedCmPerSec : Motion.ReverseSpeedCmPerSec);
 				if (LockedTargetId == 0 && InitialOpeningSearchBackouts > 0)
 				{
@@ -3972,6 +3996,8 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 				AutoInsertionStartLocation = GetActorLocation();
 				AutoInsertionStartForward = GetActorForwardVector().GetSafeNormal2D();
 				AutoInsertionTargetStartLocation = AutoPickupSelectedPallet->GetActorLocation();
+				AutoInsertionTargetStartRotation = AutoPickupSelectedPallet->GetActorQuat();
+				bAutoInsertionPlanEntryConfirmed = false;
 				AutoInsertionPlanTimeoutSeconds = FMath::Max(10.f, AutoRequiredForwardTravelCm / 1.f + 10.f);
 				AutoInsertionInitialGapCm = ChassisTipToFront;
 				AutoInsertionLastObservedTravelCm = 0.f;
@@ -4022,6 +4048,16 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		LastAutoInsertionTravelCm = ChassisTravel;
 		const bool bInsertionControlGeometry = bHasControlGeometry;
 		const float InsertionNow = GetWorld()->GetTimeSeconds();
+        // The safety interlock is evaluated later in the tick. Preserve the
+        // validated plan while a moving vehicle yields, and keep requesting
+        // drive so the interlock tests the path again and releases normally.
+        const bool bTrafficYield = SafetyInterlockStatus.StartsWith(TEXT("통행 양보 정지:")) ||
+            SafetyInterlockStatus.StartsWith(TEXT("재출발 대기:"));
+        if (bTrafficYield && !bImpactSafetyStopActive)
+        {
+            AutoInsertionLastProgressTime = InsertionNow;
+            AutoPickupStateElapsed = FMath::Max(0.f, AutoPickupStateElapsed - DeltaSeconds);
+        }
 		if (ChassisTravel >= AutoInsertionProgressCm + .5f) { AutoInsertionProgressCm = ChassisTravel; AutoInsertionLastProgressTime = InsertionNow; }
 		if (bFresh && !bAutoInsertionOcclusionConfirmed) { AutoInsertionLastObservedTravelCm = ChassisTravel; AutoInsertionLastObservedTime = ControlDetection.TimestampSeconds; }
 		const float HeadingCos = FVector::DotProduct(AutoInsertionStartForward, GetActorForwardVector().GetSafeNormal2D());
@@ -4039,7 +4075,8 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		const float TargetLateralMovement = FVector::DotProduct(TargetMovement, InsertionRight);
 		const bool bTargetStationary = AutoPickupSelectedPallet.IsValid() &&
 			TargetLongitudinalMovement >= -5.f && TargetLongitudinalMovement <= 15.f &&
-			FMath::Abs(TargetLateralMovement) <= 5.f && FMath::Abs(TargetMovement.Z) <= 5.f;
+			FMath::Abs(TargetLateralMovement) <= 5.f && FMath::Abs(TargetMovement.Z) <= 5.f &&
+			AutoInsertionTargetStartRotation.AngularDistance(AutoPickupSelectedPallet->GetActorQuat()) <= FMath::DegreesToRadians(3.f);
 		const bool bRecentBlock = bImpactSafetyStopActive || (LastCollisionHit.bBlockingHit && InsertionNow <= LastCollisionHitExpireTime);
 		// Verify that a visible fork mesh actually intersects an observation ray.
 		// Its world-space bounds are conservative, so this is an occlusion
@@ -4070,8 +4107,8 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		if (!bHeadingSafe || !bCrossTrackSafe || !bForkAxesHeld || !bTargetStationary || bRecentBlock ||
 			AutoPickupStateElapsed > AutoInsertionPlanTimeoutSeconds || ProgressAge > 3.f || ChassisTravel > AutoMaximumForwardTravelCm)
 		{
-			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d travel=%.2f goal=%.2f remaining=%.2f elapsed=%.2f timeout=%.2f progressAge=%.2f headingDeg=%.2f lateral=%.2f targetMove=%.2f axis=(%.2f,%.2f,%.2f) collision=%d fresh=%d forkOcclusion=%d blind=%.2f/%.2f"),
-				AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm,
+			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] vehicle=%d attempt=%d target=%d sensor=%d analysis=%d travel=%.2f goal=%.2f remaining=%.2f elapsed=%.2f timeout=%.2f progressAge=%.2f headingDeg=%.2f lateral=%.2f targetMove=%.2f axis=(%.2f,%.2f,%.2f) collision=%d fresh=%d forkOcclusion=%d blind=%.2f/%.2f"),
+				FleetId + 1, AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm,
 				FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel), AutoPickupStateElapsed, AutoInsertionPlanTimeoutSeconds, ProgressAge,
 				FMath::RadiansToDegrees(FMath::Acos(FMath::Clamp(HeadingCos, -1.f, 1.f))), CrossTrackError,
 				AutoPickupSelectedPallet.IsValid() ? TargetMovement.Size() : -1.f,
@@ -4083,7 +4120,38 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			CancelAutoPickup(Reason, true);
 			return;
 		}
-		if (!bInsertionControlGeometry && !bExpectedForkOcclusion)
+		// Once both real tips have crossed the previously measured front plane,
+		// verify their current physical clearance against the original openings.
+		// The openings visible around inserted forks can be truncated or contain
+		// fork pixels, so those later boxes cannot replace the verified path.
+		if (!bAutoInsertionPlanEntryConfirmed && bHeadingSafe && bCrossTrackSafe && bForkAxesHeld &&
+			bTargetStationary && !bRecentBlock && ChassisTravel >= FMath::Max(0.f, AutoInsertionInitialGapCm) &&
+			LeftForkCollision && RightForkCollision)
+		{
+			const auto FitsOpening = [&](const UBoxComponent* Fork, int32 Index)
+			{
+				const FVector Tip = Fork->GetComponentTransform().TransformPosition(FVector(Fork->GetScaledBoxExtent().X, 0.f, 0.f));
+				const FVector Delta = Tip - (AutoInsertionOpeningWorld[Index] + TargetMovement);
+				const float Depth = FVector::DotProduct(Delta, AutoInsertionStartForward);
+				const float Lateral = FMath::Abs(FVector::DotProduct(Delta, InsertionRight));
+				const float Vertical = FMath::Abs(FVector::DotProduct(Delta, AutoInsertionOpeningUp));
+				return Depth >= 1.f && AutoInsertionOpeningWidth[Index] > 0.f && AutoInsertionOpeningHeight[Index] > 0.f &&
+					Lateral + Fork->GetScaledBoxExtent().Y + AutoForkOpeningSideClearanceCm <= AutoInsertionOpeningWidth[Index] * .5f &&
+					Vertical + Fork->GetScaledBoxExtent().Z + AutoForkOpeningBottomClearanceCm <= AutoInsertionOpeningHeight[Index] * .5f;
+			};
+			bAutoInsertionPlanEntryConfirmed =
+				(FitsOpening(LeftForkCollision, 0) && FitsOpening(RightForkCollision, 1)) ||
+				(FitsOpening(LeftForkCollision, 1) && FitsOpening(RightForkCollision, 0));
+			if (bAutoInsertionPlanEntryConfirmed)
+			{
+				AutoInsertionConflictStartTime = AutoInsertionHeightUnavailableStartTime = -BIG_NUMBER;
+				AutoInsertionConflictFrames = 0;
+				UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_ENTRY] vehicle=%d target=%d sensor=%d analysis=%d travel=%.2f gap=%.2f remaining=%.2f: both tips inside verified openings"),
+					FleetId + 1, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel,
+					AutoInsertionInitialGapCm, FMath::Max(0.f, AutoRequiredForwardTravelCm - ChassisTravel));
+			}
+		}
+		if (!bInsertionControlGeometry && !bExpectedForkOcclusion && !bAutoInsertionPlanEntryConfirmed)
 		{
 			UE_LOG(LogTemp, Warning, TEXT("[R16HD_INSERT_STOP] attempt=%d target=%d sensor=%d analysis=%d reason=observation-unavailable travel=%.2f goal=%.2f forkOcclusion=%d"), AutoPickupAttemptId, LockedTargetId, LastProcessedSensorFrameId, LastVisionFrameNumber, ChassisTravel, AutoRequiredForwardTravelCm, bForkBlocksObservation);
 			bResumeAlignmentAfterTracking = true;
@@ -4104,7 +4172,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 			if (InsertionNow - AutoInsertionConflictStartTime > 2.f) CancelAutoPickup(TEXT("삽입 관측 불일치 재확인 실패"), true);
 			return;
 		}
-		if (bInsertionControlGeometry && !bAutoInsertionOcclusionConfirmed)
+		if (bInsertionControlGeometry && !bAutoInsertionOcclusionConfirmed && !bAutoInsertionPlanEntryConfirmed)
 		{
 			float TipToFront, RemainingAdvance, ReachRemaining, ChassisAdvance, LateralError, LiftCorrection;
 			bool bHeightTargetValid = false;
@@ -4236,7 +4304,7 @@ void AAutomatedForklift::UpdateAutoPickup(float DeltaSeconds)
 		// Slow insertion must not look stalled while the
 		// vehicle takes up driveline slack or contacts the pallet face.
 		bLastAutoDriveBlocked = AutoPickupStateElapsed > 4.f && ChassisTravel < .5f;
-		AutoPickupStatus = FString::Printf(TEXT("straight insertion: %.1f / %.1fcm (%s, blind %.1fcm/%.1fs, lateral %.1fcm); R/F %.1fcm"), ChassisTravel, AutoRequiredForwardTravelCm, bAutoInsertionOcclusionConfirmed ? TEXT("confirmed fork occlusion; saved plan") : (bFresh ? TEXT("fresh RGB-D") : (bForkBlocksObservation ? TEXT("fork occlusion") : TEXT("verified entry path"))), BlindTravel, BlindAge, CrossTrackError, ReachCm);
+		AutoPickupStatus = FString::Printf(TEXT("straight insertion: %.1f / %.1fcm (%s, blind %.1fcm/%.1fs, lateral %.1fcm); R/F %.1fcm"), ChassisTravel, AutoRequiredForwardTravelCm, bAutoInsertionPlanEntryConfirmed ? TEXT("both forks entered; saved plan") : (bAutoInsertionOcclusionConfirmed ? TEXT("confirmed fork occlusion; saved plan") : (bFresh ? TEXT("fresh RGB-D") : (bForkBlocksObservation ? TEXT("fork occlusion") : TEXT("verified entry path")))), BlindTravel, BlindAge, CrossTrackError, ReachCm);
 		if (ChassisTravel >= AutoRequiredForwardTravelCm)
 		{
 			AutoDriveInput = 0.f;

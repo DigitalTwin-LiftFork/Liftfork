@@ -12,6 +12,7 @@
 #include "Engine/StaticMeshActor.h"
 #include "Components/StaticMeshComponent.h"
 #include "Components/TextRenderComponent.h"
+#include "DrawDebugHelpers.h"
 
 AForkliftFleetManager::AForkliftFleetManager()
 {
@@ -24,6 +25,42 @@ void AForkliftFleetManager::RegisterForklift(AAutomatedForklift* Forklift)
 	if (!IsValid(Forklift) || AllForklifts.Contains(Forklift)) return;
 	AllForklifts.Add(Forklift);
 	Forklift->SetFleetIdentity(NextFleetId++, this);
+}
+
+void AForkliftFleetManager::InitializeParking(AAutomatedForklift* LeadForklift)
+{
+	ParkingLead = LeadForklift;
+	bParkingDeploymentPending = IsValid(LeadForklift) && GetWorld() && GetWorld()->GetMapName().Contains(TEXT("Factory"));
+	NextParkingAttemptSeconds = 0.f;
+	if (!bParkingDeploymentPending) return;
+	ParkingPositions.Add(0, LeadForklift->GetActorLocation());
+	// Initial placement only: reserve three clear footprints along the wall
+	// opposite inbound, before any vehicle starts a job.
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+	{
+		if (!It->GetActorNameOrLabel().StartsWith(TEXT("Factory_Floor"))) continue;
+		const FBox Floor = It->GetComponentsBoundingBox();
+		if (!Floor.IsValid || Floor.GetSize().X < 2500.f || Floor.GetSize().Y < 2000.f) break;
+		const float Y = Floor.Max.Y - 500.f;
+		for (float X = Floor.Min.X + 500.f; X + 1500.f <= Floor.Max.X - 500.f; X += 300.f)
+		{
+			const FVector A(X, Y, LeadForklift->GetActorLocation().Z);
+			const FVector B(X + 750.f, Y, A.Z), C(X + 1500.f, Y, A.Z);
+			if (!IsSpawnAreaClear(A, LeadForklift) || !IsSpawnAreaClear(B, LeadForklift) || !IsSpawnAreaClear(C, LeadForklift)) continue;
+			LeadForklift->SetActorLocationAndRotation(A, FRotator(0.f, -90.f, 0.f), false, nullptr, ETeleportType::TeleportPhysics);
+			ParkingPositions.Add(0, A); ParkingPositions.Add(1, B); ParkingPositions.Add(2, C);
+			UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] reserved three parking positions facing inbound"));
+			return;
+		}
+		break;
+	}
+	UE_LOG(LogTemp, Warning, TEXT("[FORKLIFT_FLEET] no clear three-vehicle parking row; retaining existing lead position"));
+}
+
+bool AForkliftFleetManager::GetParkingPosition(int32 FleetId, FVector& OutPosition) const
+{
+	if (const FVector* Position = ParkingPositions.Find(FleetId)) { OutPosition = *Position; return true; }
+	return false;
 }
 
 bool AForkliftFleetManager::IsSpawnAreaClear(const FVector& Location, const AAutomatedForklift* IgnoreForklift) const
@@ -48,7 +85,7 @@ bool AForkliftFleetManager::IsSpawnAreaClear(const FVector& Location, const AAut
 	// every candidate as occupied.
 	const FVector QueryLocation = Location + FVector(0.f, 0.f, 8.f);
 	const FCollisionShape Footprint = FCollisionShape::MakeBox(FVector(275.f, 105.f, 42.f));
-	if (!GetWorld()->OverlapMultiByObjectType(Overlaps, QueryLocation, IgnoreForklift ? IgnoreForklift->GetActorQuat() : FQuat::Identity, ObjectTypes, Footprint, Query)) return true;
+	if (!GetWorld()->OverlapMultiByObjectType(Overlaps, QueryLocation, FRotator(0.f, -90.f, 0.f).Quaternion(), ObjectTypes, Footprint, Query)) return true;
 	for (const FOverlapResult& Overlap : Overlaps)
 	{
 		const AActor* Other = Overlap.GetActor();
@@ -64,13 +101,48 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 
 	if (PatrolForklifts.Num() >= TargetWorkers) return true;
 	const int32 Missing = TargetWorkers - PatrolForklifts.Num();
 	const FVector Origin = LeadForklift->GetActorLocation();
-	const FRotator Rotation = LeadForklift->GetActorRotation();
+	const FRotator Rotation(0.f, -90.f, 0.f);
 	TArray<FVector> SpawnLocations;
+	if (PatrolForklifts.IsEmpty() && Missing == 2 && ParkingPositions.Contains(1) && ParkingPositions.Contains(2) &&
+		IsSpawnAreaClear(ParkingPositions[1], LeadForklift) && IsSpawnAreaClear(ParkingPositions[2], LeadForklift))
+	{
+		SpawnLocations.Add(ParkingPositions[1]); SpawnLocations.Add(ParkingPositions[2]);
+	}
+	FBox FactoryFloor(ForceInit);
+	for (TActorIterator<AStaticMeshActor> It(GetWorld()); It; ++It)
+		if (It->GetActorNameOrLabel().StartsWith(TEXT("Factory_Floor"))) { FactoryFloor = It->GetComponentsBoundingBox(); break; }
+	if (SpawnLocations.IsEmpty() && FactoryFloor.IsValid && FactoryFloor.GetSize().X > 2000.f && FactoryFloor.GetSize().Y > 2000.f)
+	{
+		// Search pairs along one perimeter edge, inset from the wall. Test the
+		// complete footprint and floor before creating either vehicle.
+		const float Inset = 500.f, Spacing = 750.f;
+		for (const int32 Edge : {1, 2, 3})
+		{
+			if (!SpawnLocations.IsEmpty()) break;
+			const bool bAlongX = Edge < 2;
+			const float Min = (bAlongX ? FactoryFloor.Min.X : FactoryFloor.Min.Y) + Inset;
+			const float Max = (bAlongX ? FactoryFloor.Max.X : FactoryFloor.Max.Y) - Inset;
+			const float Fixed = Edge == 0 ? FactoryFloor.Min.Y + Inset : Edge == 1 ? FactoryFloor.Max.Y - Inset : Edge == 2 ? FactoryFloor.Min.X + Inset : FactoryFloor.Max.X - Inset;
+			for (float Along = Min; Along + Spacing <= Max && SpawnLocations.IsEmpty(); Along += 300.f)
+			{
+				const FVector A(bAlongX ? Along : Fixed, bAlongX ? Fixed : Along, Origin.Z);
+				const FVector B(bAlongX ? Along + Spacing : Fixed, bAlongX ? Fixed : Along + Spacing, Origin.Z);
+				// Inbound is on the Min.Y side of Factory; keep parking on the
+				// opposite half instead of overlapping marked inbound bays.
+				if (A.Y < FactoryFloor.GetCenter().Y || B.Y < FactoryFloor.GetCenter().Y) continue;
+				if (FVector::Dist2D(A, Origin) < 700.f || FVector::Dist2D(B, Origin) < 700.f ||
+					!IsSpawnAreaClear(A, LeadForklift) || (Missing > 1 && !IsSpawnAreaClear(B, LeadForklift))) continue;
+				SpawnLocations.Add(A); if (Missing > 1) SpawnLocations.Add(B);
+			}
+		}
+	}
 	const FVector Right = LeadForklift->GetActorRightVector();
 	const FVector Forward = LeadForklift->GetActorForwardVector();
 	const float CandidateRadii[] = {1600.f, 2000.f, 2400.f, 3000.f, 3700.f, 4500.f, 5400.f, 6400.f};
 	for (const float Radius : CandidateRadii)
 	{
+		if (FactoryFloor.IsValid) break;
+		if (SpawnLocations.Num() >= Missing) break;
 		for (int32 Direction = 0; Direction < 16 && SpawnLocations.Num() < Missing; ++Direction)
 		{
 			const float Angle = 2.f * UE_PI * static_cast<float>(Direction) / 16.f;
@@ -112,8 +184,12 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 
 			return false;
 		}
 		RegisterForklift(NewForklift);
+		ParkingPositions.Add(NewForklift->GetFleetId(), NewForklift->GetActorLocation());
 		PatrolForklifts.Add(NewForklift);
 		Spawned.Add(NewForklift);
+		const FVector Mark = Candidate - FVector(0.f, 0.f, LeadForklift->BodyCollision->GetScaledBoxExtent().Z - 3.f);
+		DrawDebugBox(GetWorld(), Mark, FVector(300.f, 130.f, 1.f), LeadForklift->GetActorQuat(), FColor::Cyan, true, -1.f, 0, 4.f);
+		DrawDebugString(GetWorld(), Mark + FVector(0.f, 0.f, 15.f), FString::Printf(TEXT("F-%02d STANDBY"), NewForklift->GetFleetId() + 1), nullptr, FColor::Cyan, -1.f, false);
 	}
 	UE_LOG(LogTemp, Display, TEXT("[FORKLIFT_FLEET] Deployed exactly %d separate patrol forklifts; player forklift remains untouched."), Spawned.Num());
 	return Spawned.Num() == Missing;
@@ -121,7 +197,7 @@ bool AForkliftFleetManager::DeployFleet(AAutomatedForklift* LeadForklift, int32 
 
 bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklift, int32 Total, FString& Error)
 {
-	if (!IsValid(LeadForklift) || Total != 3) { Error = TEXT("전체 차량 수는 3대로 고정입니다"); return false; }
+	if (!IsValid(LeadForklift) || Total < 1 || Total > 3) { Error = TEXT("전체 차량 수는 1~3대입니다"); return false; }
 	if (bStagingOperationActive || bStagingPreparationPending || bPlayerDeliveryOrderPending || !WorkTasks.IsEmpty())
 	{ Error = TEXT("편대 작업 중에는 차량 수를 변경할 수 없습니다"); return false; }
 	RegisterForklift(LeadForklift);
@@ -135,7 +211,9 @@ bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklif
 		for (int32 Index = PatrolForklifts.Num() - 1; Index >= Workers; --Index)
 		{
 			AAutomatedForklift* Worker = PatrolForklifts[Index];
-			if (IsValid(Worker) && (Worker->HasSupportedPallet() || (Worker->GetAutoPickupState() == EAutoPickupState::Inserting || Worker->GetAutoPickupState() == EAutoPickupState::Lifting)))
+			const EAutoPickupState Pickup = IsValid(Worker) ? Worker->GetAutoPickupState() : EAutoPickupState::Idle;
+			if (IsValid(Worker) && (Worker->HasSupportedPallet() || Worker->IsNavigationActive() ||
+				(Pickup != EAutoPickupState::Idle && Pickup != EAutoPickupState::Complete && Pickup != EAutoPickupState::Stopped && Pickup != EAutoPickupState::Failed)))
 			{ Error = TEXT("제거할 차량이 운반 또는 주행 중입니다. 정지 후 다시 시도하세요"); return false; }
 		}
 		for (int32 Index = PatrolForklifts.Num() - 1; Index >= Workers; --Index)
@@ -148,6 +226,7 @@ bool AForkliftFleetManager::SetTotalVehicleCount(AAutomatedForklift* LeadForklif
 		NextFleetId = Total;
 	}
 	ConfiguredWorkerCount = Workers;
+	bParkingDeploymentPending = false;
 	Error = FString::Printf(TEXT("전체 차량 %d대 배치 완료"), Total);
 	LeadForklift->SetFleetOperationMessage(Error);
 	return true;
@@ -767,6 +846,12 @@ void AForkliftFleetManager::UpdateDeadlockHandling(float DeltaSeconds)
 void AForkliftFleetManager::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (bParkingDeploymentPending && GetWorld() && GetWorld()->GetTimeSeconds() >= NextParkingAttemptSeconds)
+	{
+		NextParkingAttemptSeconds = GetWorld()->GetTimeSeconds() + 5.f;
+		if (!ParkingLead.IsValid()) bParkingDeploymentPending = false;
+		else if (DeployFleet(ParkingLead.Get(), 2)) { bParkingDeploymentPending = false; ParkingLead->SetFleetOperationMessage(TEXT("지게차 2·3번 대기 위치 배치 완료")); }
+	}
 	AllForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
 	PatrolForklifts.RemoveAll([](const TObjectPtr<AAutomatedForklift>& Forklift) { return !IsValid(Forklift); });
 	if (bStagingPreparationPending)

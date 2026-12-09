@@ -20,6 +20,13 @@ void AForkliftSensorHUD::DrawHUD()
 	if (!Canvas || !PlayerOwner) return;
 	AAutomatedForklift* Forklift = Cast<AAutomatedForklift>(PlayerOwner->GetPawn());
 	if (!IsValid(Forklift)) return;
+	AAutomatedForklift* ViewedForklift = Cast<AAutomatedForklift>(PlayerOwner->GetViewTarget());
+	if (!IsValid(ViewedForklift)) ViewedForklift = Forklift;
+	if (const AAutomatedForklift* Viewed = Cast<AAutomatedForklift>(PlayerOwner->GetViewTarget()))
+	{
+		DrawRect(FLinearColor(.015f, .025f, .04f, .9f), 12.f, 12.f, 275.f, 26.f);
+		DrawText(FString::Printf(TEXT("VIEW F-%02d / CONTROL F-%02d"), Viewed->GetFleetId() + 1, Forklift->GetFleetId() + 1), FLinearColor::White, 20.f, 17.f, nullptr, .75f);
+	}
 
 	const bool bShowDiagnostics = Forklift->IsDetailedSensorDiagnostics();
 	const auto DrawBatteryPanel = [this, Forklift]()
@@ -95,13 +102,13 @@ void AForkliftSensorHUD::DrawHUD()
 	}
 		// The map owns the left preview area only while RGB-D preview is hidden.
 		// This prevents the SLAM map from covering the live depth/RGB pair.
-		if (const UForkliftSlamComponent* Slam = Forklift->FindComponentByClass<UForkliftSlamComponent>(); Slam && Slam->bShowMap && Forklift->GetPalletSensorDisplayMode() == 0)
+		if (const UForkliftSlamComponent* Slam = ViewedForklift->FindComponentByClass<UForkliftSlamComponent>(); Slam && Slam->bShowMap && ViewedForklift->GetPalletSensorDisplayMode() == 0)
 	{
 		const float MX = 20.f, MY = 100.f, Size = FMath::Min(300.f, Canvas->SizeY * .40f);
 		const float Scale = Size / 3000.f;
 		// Occupancy cells are in the SLAM sensor frame. Factory odometry is a
 		// separate route frame and can drift away from the drawn cells.
-		const FVector2D Pose = Slam->GetPredictedPosition(Forklift->GetWorld()->GetTimeSeconds());
+		const FVector2D Pose = Slam->GetPredictedPosition(ViewedForklift->GetWorld()->GetTimeSeconds());
 		DrawRect(FLinearColor(.025f, .035f, .05f, .94f), MX, MY, Size, Size);
 		for (const auto& Cell : Slam->GetCells())
 		{
@@ -112,7 +119,7 @@ void AForkliftSensorHUD::DrawHUD()
 				(Cell.Value < 0 ? FLinearColor(.22f, .27f, .32f) : FLinearColor(.12f, .15f, .19f));
 			DrawRect(Color, MX + PX, MY + PY, FMath::Max(1.f, UForkliftSlamComponent::CellCm * Scale), FMath::Max(1.f, UForkliftSlamComponent::CellCm * Scale));
 		}
-				for (const FVector2D& Point : Forklift->GetNavigationRoute())
+				for (const FVector2D& Point : ViewedForklift->GetNavigationRoute())
 		{
 			const FVector2D D = (Point - Pose) * Scale;
 			const float X = Size*.5f+D.Y, Y = Size*.5f-D.X;
@@ -121,21 +128,21 @@ void AForkliftSensorHUD::DrawHUD()
 		}
 		for (int32 Index = 0; Index < AAutomatedForklift::WorkStationCount; ++Index)
 		{
-			if (!Forklift->IsWorkStationRegistered(Index)) continue;
-			const FVector2D D = (Forklift->GetWorkStationPosition(Index) - Pose) * Scale;
+			if (!ViewedForklift->IsWorkStationRegistered(Index)) continue;
+			const FVector2D D = (ViewedForklift->GetWorkStationPosition(Index) - Pose) * Scale;
 			const float X = Size * .5f + D.Y, Y = Size * .5f - D.X;
 			if (X < 5.f || Y < 5.f || X > Size - 36.f || Y > Size - 15.f) continue;
 			const FLinearColor Color = Index == 0 ? FLinearColor(0.f, .85f, 1.f) : FLinearColor::Yellow;
 			DrawRect(Color, MX + X - 3.f, MY + Y - 3.f, 6.f, 6.f);
 			DrawText(AAutomatedForklift::WorkStationLabel(Index), Color, MX + X + 5.f, MY + Y - 7.f, nullptr, .7f);
 		}
-		if (Forklift->IsNavigationActive() && Forklift->HasNavigationGoal())
+		if (ViewedForklift->IsNavigationActive() && ViewedForklift->HasNavigationGoal())
 		{
-			const FVector2D D=(Forklift->GetNavigationGoal()-Pose)*Scale;
+			const FVector2D D=(ViewedForklift->GetNavigationGoal()-Pose)*Scale;
 			const float X=Size*.5f+D.Y, Y=Size*.5f-D.X;
 			if (X>=4 && Y>=4 && X<Size-4 && Y<Size-4)
 			{
-				const bool bWaypoint = Forklift->IsNavigationPickupWaypoint();
+				const bool bWaypoint = ViewedForklift->IsNavigationPickupWaypoint();
 				const FLinearColor GoalColor = bWaypoint ? FLinearColor(.1f,.5f,1.f) : FLinearColor(1.f,.2f,.8f);
 				DrawRect(GoalColor, MX+X-4, MY+Y-4, 8.f, 8.f);
 				DrawText(bWaypoint ? TEXT("경유지") : TEXT("목표"), GoalColor, MX+X+6.f, MY+Y-7.f, nullptr, .65f);
@@ -144,17 +151,17 @@ void AForkliftSensorHUD::DrawHUD()
 		const float CX = MX + Size * .5f, CY = MY + Size * .5f;
 		DrawRect(FLinearColor::Yellow, CX - 3.f, CY - 3.f, 6.f, 6.f);
 		DrawLine(CX, CY, CX + FMath::Sin(Slam->GetPredictedYaw()) * 18.f, CY - FMath::Cos(Slam->GetPredictedYaw()) * 18.f, FLinearColor::Yellow, 2.f);
-		DrawText(TEXT("LiDAR / SLAM | 클릭해 탐색된 목표 선택"), FLinearColor::White, MX, MY - 20.f, nullptr, .8f);
+		DrawText(FString::Printf(TEXT("F-%02d LiDAR / SLAM%s"), ViewedForklift->GetFleetId() + 1, ViewedForklift == Forklift ? TEXT(" | click to navigate") : TEXT(" | view only")), FLinearColor::White, MX, MY - 20.f, nullptr, .8f);
 		DrawText(Slam->GetStatus(), FLinearColor::Yellow, MX, MY + Size + 4.f, nullptr, .75f);
 		DrawText(FString::Printf(TEXT("x %.2f m  y %.2f m | match %.0f%%"), Pose.X / 100., Pose.Y / 100., Slam->GetConfidence() * 100.f), FLinearColor::White, MX, MY + Size + 22.f, nullptr, .75f);
 		DrawText(TEXT("M: map  B: reset  L: LiDAR rays"), FLinearColor::White, MX, MY + Size + 40.f, nullptr, .75f);
 		DrawText(FString::Printf(TEXT("Scans: %d | Map updates: %d"), Slam->GetScanCount(), Slam->GetMapUpdateCount()), FLinearColor::White, MX, MY + Size + 58.f, nullptr, .75f);
-		if (const auto* Sensor = Forklift->FindComponentByClass<UForkliftNavigationSensorComponent>())
+		if (const auto* Sensor = ViewedForklift->FindComponentByClass<UForkliftNavigationSensorComponent>())
 		{
 			// Sensor-local preview stays live even when map localization is uncertain.
 			const float LX = MX + Size + 12.f, LY = MY, LS = FMath::Min(160.f, Size);
 			DrawRect(FLinearColor(.02f, .035f, .05f, .95f), LX, LY, LS, LS);
-			DrawText(TEXT("LIVE LiDAR (all elevations)"), FLinearColor::White, LX, LY - 18.f, nullptr, .65f);
+			DrawText(FString::Printf(TEXT("F-%02d LIVE LiDAR (all elevations)"), ViewedForklift->GetFleetId() + 1), FLinearColor::White, LX, LY - 18.f, nullptr, .65f);
 			const float Range = FMath::Max(Sensor->MaximumRangeCm, 1.f);
 			for (const auto& Ray : Sensor->GetLatestScan().Samples)
 			{
@@ -167,10 +174,12 @@ void AForkliftSensorHUD::DrawHUD()
 		}
 	}
 
-	UTextureRenderTarget2D* SensorImage = Forklift->GetPalletSensorRenderTarget();
-	const int32 Mode = Forklift->GetPalletSensorDisplayMode();
+	UTextureRenderTarget2D* SensorImage = ViewedForklift->GetPalletSensorRenderTarget();
+	const int32 Mode = ViewedForklift->GetPalletSensorDisplayMode();
 	if (SensorImage && Mode != 0)
 	{
+	AAutomatedForklift* const ControlledForklift = Forklift;
+	Forklift = ViewedForklift;
 
 	const float Aspect = static_cast<float>(SensorImage->SizeX) / FMath::Max(1, SensorImage->SizeY);
 
@@ -366,6 +375,7 @@ void AForkliftSensorHUD::DrawHUD()
 			}
 		}
 	}
+	Forklift = ControlledForklift;
 	}
 	DrawNavigationPanel();
 	// Draw last so the optional RGB-D preview cannot cover load telemetry.

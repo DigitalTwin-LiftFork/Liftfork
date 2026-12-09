@@ -18,6 +18,8 @@ public:
 	virtual void Tick(float DeltaSeconds) override;
 
 	void RegisterForklift(AAutomatedForklift* Forklift);
+	void InitializeParking(AAutomatedForklift* LeadForklift);
+	bool GetParkingPosition(int32 FleetId, FVector& OutPosition) const;
 	void ToggleFleetOperation(AAutomatedForklift* RequestingForklift);
 	void NotifyPlayerDeliveryOrder(AAutomatedForklift* RequestingForklift, int32 Zone, int32 Slot);
 	void NotifyStationArrival(AAutomatedForklift* Forklift, int32 Zone, int32 Slot);
@@ -90,4 +92,8 @@ private:
 	int32 NextFleetId = 0;
 	static constexpr int32 PatrolFleetSize = 3;
 	int32 ConfiguredWorkerCount = 2;
+	TWeakObjectPtr<AAutomatedForklift> ParkingLead;
+	TMap<int32, FVector> ParkingPositions;
+	bool bParkingDeploymentPending = false;
+	float NextParkingAttemptSeconds = 0.f;
 };

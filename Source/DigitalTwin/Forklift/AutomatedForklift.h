@@ -654,6 +654,9 @@ private:
 	bool bTransportPickupContactPending = false;
 	float TransportPickupRetryAt = 0.f;
 	float TransportPhaseElapsed = 0.f;
+	TWeakObjectPtr<AActor> TransportUnloadTarget;
+	bool bTransportUnloadGroundVerified = false;
+	bool bTransportUnloadWithdrawalComplete = false;
 	float TransportSupportLossSeconds = 0.f;
 	FVector TransportBackOutStart = FVector::ZeroVector;
 	float TransportBackOutTargetCm = 200.f;
@@ -731,12 +734,14 @@ private:
 	FVector DetectionBackoutStart = FVector::ZeroVector, DetectionBackoutForward = FVector::ForwardVector;
 	float DetectionBackoutTargetCm = 20.f;
 	FVector DetectionSearchOrigin = FVector::ZeroVector, DetectionSearchTargetAnchor = FVector::ZeroVector;
-	float DetectionSearchMaxRadiusCm = 600.f;
+	float DetectionSearchMaxRadiusCm = 1800.f;
 	bool bDetectionSearchOriginValid = false, bDetectionSearchForward = false;
 	void BeginDetectionSearchMovement(int32 Retry);
 	FVector AutoInsertionStartLocation = FVector::ZeroVector;
 	FVector AutoInsertionStartForward = FVector::ForwardVector;
 	FVector AutoInsertionTargetStartLocation = FVector::ZeroVector;
+	FQuat AutoInsertionTargetStartRotation = FQuat::Identity;
+	bool bAutoInsertionPlanEntryConfirmed = false;
 	FVector AutoInsertionOpeningWorld[2] = {FVector::ZeroVector, FVector::ZeroVector};
 	FVector AutoInsertionOpeningUp = FVector::UpVector;
 	float AutoInsertionOpeningHeight[2] = {0.f, 0.f};

@@ -42,7 +42,8 @@ class TransportTests(unittest.TestCase):
     def test_general_order_at_inbound_dispatches_automatic_pickup(self):
         data = dict(self.data)
         data['slots'] = [dict(id='INBOUND-01-01', kind='inbound', occupied=True, pallet='P-001'),
-                         dict(id='A-01', occupied=False, pallet='')]
+                         dict(id='A-01', occupied=False, pallet=''),
+                         dict(id='B-01', occupied=True, pallet='P-002'), dict(id='B-02', occupied=False, pallet='')]
         data['simulation'] = dict(fleet=[dict(id=1, loaded='')])
         self.c.sync(copy.deepcopy(data))
         job = self.c.create(dict(pallet='P-001', destination='A-01'))['id']
@@ -71,7 +72,7 @@ class TransportTests(unittest.TestCase):
         data['simulation']['fleet'][0]['available_for_auto_job'] = True
         self.assertEqual(self.c.sync(copy.deepcopy(data))['auto_jobs'][0]['id'], job)
 
-    def test_round_robin_skips_vehicle_unavailable_for_auto_work(self):
+    def test_unassigned_job_does_not_dispatch_parked_vehicles(self):
         data = dict(self.data)
         data['slots'] = [dict(id='INBOUND-01-01', kind='inbound', occupied=True, pallet='P-001'),
                          dict(id='A-01', occupied=False, pallet='')]
@@ -80,26 +81,66 @@ class TransportTests(unittest.TestCase):
                                          dict(id=3, loaded='', available_for_auto_job=True)])
         self.c.sync(copy.deepcopy(data))
         job = self.c.create(dict(pallet='P-001', destination='A-01'))['id']
+        self.assertEqual(self.c.sync(copy.deepcopy(data))['auto_jobs'], [])
+        data['simulation']['fleet'][0]['available_for_auto_job'] = True
         assigned = self.c.sync(copy.deepcopy(data))['auto_jobs'][0]
-        self.assertEqual((assigned['id'], assigned['vehicle_id']), (job, 2))
+        self.assertEqual((assigned['id'], assigned['vehicle_id']), (job, 1))
 
-    def test_failed_pickup_deferred_releases_vehicle_and_retains_paused_job(self):
+    def test_single_failed_pickup_is_removed_on_recovery(self):
         data = dict(self.data)
         data['slots'] = [dict(id='INBOUND-01-01', kind='inbound', occupied=True, pallet='P-001'),
                          dict(id='A-01', occupied=False, pallet='')]
         data['simulation'] = dict(fleet=[dict(id=3, loaded='', available_for_auto_job=True)])
         self.c.sync(copy.deepcopy(data))
         job = self.c.create(dict(pallet='P-001', destination='A-01'))['id']
+        self.c.db.execute('UPDATE jobs SET vehicle_id=3 WHERE id=?', (job,))
+        self.c.db.commit()
         self.assertEqual(self.c.sync(copy.deepcopy(data))['auto_jobs'][0]['vehicle_id'], 3)
         data['auto_reports'] = [dict(id=job, status='failed', message='opening missing')]
         self.c.sync(copy.deepcopy(data))
         data.pop('auto_reports')
-        retry = self.c.defer_failed_pickup(job)['id']
-        row = next(j for j in self.c.rows() if j['id'] == retry)
-        self.assertEqual((row['status'], row['priority'], row['pause_requested'], row['vehicle_id']), ('queued', 0, 1, 0))
-        self.assertEqual(self.c.sync(copy.deepcopy(data))['auto_jobs'], [])
-        self.c.pause(retry, resume=True)
-        self.assertEqual(self.c.sync(copy.deepcopy(data))['auto_jobs'][0]['id'], retry)
+        result = self.c.defer_failed_pickup(job)
+        self.assertEqual(result['action'], 'removed')
+        self.assertIsNone(result['id'])
+        response = self.c.sync(copy.deepcopy(data))
+        self.assertEqual(response['auto_jobs'], [])
+        self.assertEqual(response['vehicle_reset']['vehicle_id'], 3)
+        self.assertTrue(response['vehicle_reset']['return_home'])
+        self.assertEqual(self.c.state()['resetting_vehicles'], [3])
+        data['vehicle_reset_ack'] = response['vehicle_reset']['id']
+        self.assertIsNone(self.c.sync(copy.deepcopy(data))['vehicle_reset'])
+        self.assertEqual(self.c.state()['resetting_vehicles'], [])
+
+    def test_reset_can_be_dismissed_only_when_vehicle_is_safely_idle(self):
+        data = dict(self.data)
+        data['simulation'] = dict(fleet=[dict(id=2, loaded='', speed_cm_s=0, available_for_auto_job=False)])
+        self.c.sync(copy.deepcopy(data))
+        self.c.vehicle_resets[2] = {'id': 'reset', 'vehicle_id': 2}
+        with self.assertRaises(ValueError): self.c.dismiss_vehicle_reset({'vehicle_id': 2})
+        data['simulation']['fleet'][0]['available_for_auto_job'] = True
+        self.c.sync(copy.deepcopy(data))
+        self.c.dismiss_vehicle_reset({'vehicle_id': 2})
+        self.assertNotIn(2, self.c.state()['resetting_vehicles'])
+
+    def test_failed_pickup_waits_for_other_vehicle_job(self):
+        data = dict(self.data)
+        data['slots'] = [dict(id='INBOUND-01-01', kind='inbound', occupied=True, pallet='P-001'),
+                         dict(id='A-01', occupied=False, pallet=''),
+                         dict(id='B-01', occupied=True, pallet='P-002'), dict(id='B-02', occupied=False, pallet='')]
+        data['simulation'] = dict(fleet=[dict(id=1, loaded='', available_for_auto_job=True)])
+        self.c.sync(copy.deepcopy(data))
+        job = self.c.create(dict(pallet='P-001', destination='A-01'))['id']
+        self.c.sync(copy.deepcopy(data))
+        data['auto_reports'] = [dict(id=job, status='failed')]
+        self.c.sync(copy.deepcopy(data)); data.pop('auto_reports')
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id) VALUES('other','P-002','B-01','B-02','queued',1,1,'auto',1)")
+        self.c.db.commit()
+        result = self.c.defer_failed_pickup(job)
+        self.assertEqual(result['action'], 'deferred')
+        retry = next(j for j in self.c.rows() if j['id'] == result['id'])
+        self.assertEqual((retry['deferred'], retry['pause_requested']), (1, 0))
+        self.c.sync(copy.deepcopy(data))
+        self.assertEqual(next(j for j in self.c.rows() if j['id'] == retry['id'])['status'], 'queued')
 
     def test_defer_rejects_loaded_vehicle(self):
         data = dict(self.data)
@@ -259,15 +300,13 @@ class TransportTests(unittest.TestCase):
 
     def test_archive_receipts_does_not_remove_cargo_or_pending(self):
         self.floor_data(); receipt=self.c.inbound(dict(item='상자',mass_kg=150))
-        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
         self.data['pallets'].append(dict(id=receipt['pallet']))
         next(s for s in self.data['slots'] if s['id']==receipt['bay']).update(occupied=True,pallet=receipt['pallet'])
         self.data['inbound_ack']=dict(id=receipt['id'],status='spawned')
         self.c.sync(copy.deepcopy(self.data))
         job=next(j['id'] for j in self.c.rows() if j['pallet']==receipt['pallet'])
-        with self.assertRaises(ValueError): self.c.archive(dict(kind='receipts',id=receipt['id']))
-        self.c.cancel(job)
-        self.assertEqual(self.c.archive(dict(kind='receipts'))['removed'],1)
+        self.assertEqual(self.c.archive(dict(kind='receipts',id=receipt['id']))['removed'],1)
+        self.assertEqual(next(j for j in self.c.rows() if j['id']==job)['status'], 'cancelled')
         self.assertEqual(self.c.state()['receipts'],[])
         self.assertTrue(any(p['id']==receipt['pallet'] for p in self.c.state()['snapshot']['pallets']))
         with self.assertRaises(ValueError): self.c.archive(dict(kind='unknown'))
@@ -313,11 +352,13 @@ class TransportTests(unittest.TestCase):
         first=self.c.inbound(dict(item='부품',mass_kg=150))
         second=self.c.inbound(dict(item='완제품',mass_kg=100))
         self.assertNotEqual(first['bay'],second['bay'])
-        with self.assertRaises(ValueError): self.c.inbound(dict(item='초과',mass_kg=150))
+        waiting=self.c.inbound(dict(item='초과',mass_kg=150))
+        self.assertEqual(waiting['status'], 'waiting')
         command=self.c.sync(copy.deepcopy(self.data))['inbound_command']
         self.assertEqual(command['id'],first['id'])
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],first['id'])
         self.data['pallets'].append(dict(id=first['pallet']))
+        next(s for s in self.data['slots'] if s['id'] == first['bay']).update(occupied=True, pallet=first['pallet'])
         self.data['inbound_ack']=dict(id=first['id'],status='spawned',message='생성 완료')
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['inbound_command']['id'],second['id'])
 
@@ -393,7 +434,7 @@ class TransportTests(unittest.TestCase):
 
     def test_total_vehicle_count_command_and_ack(self):
         self.auto_fixture()
-        for bad in (0, 1, 2, 4, 5, True, 2.5):
+        for bad in (0, 4, 5, True, 2.5):
             with self.assertRaises(ValueError):
                 self.c.set_fleet_count({'total': bad})
         command = self.c.set_fleet_count({'total': 3})
@@ -401,6 +442,54 @@ class TransportTests(unittest.TestCase):
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['fleet_count_command']['id'], command['id'])
         self.data['fleet_count_ack'] = command['id']
         self.assertIsNone(self.c.sync(copy.deepcopy(self.data))['fleet_count_command'])
+
+    def test_one_two_or_three_vehicles_can_be_requested(self):
+        for count in (1, 2, 3):
+            command = self.c.set_fleet_count({'total': count})
+            self.assertEqual(self.c.sync(copy.deepcopy(self.data))['fleet_count_command']['total'], count)
+            self.data['fleet_count_ack'] = command['id']
+            self.c.sync(copy.deepcopy(self.data))
+
+    def test_vehicle_three_outbound_first_even_if_lead_charging(self):
+        self.auto_fixture()
+        self.data['slots'].append(dict(id='OUTBOUND-01', kind='outbound', occupied=False, pallet=''))
+        self.data['simulation']['fleet'].append(dict(id=3, loaded='', available_for_auto_job=True))
+        self.data['battery'] = dict(percent=10, low_threshold=20, state='charging')
+        self.c.sync(copy.deepcopy(self.data))
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'OUTBOUND-01', 'vehicle_id': 3})['id']
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['auto_jobs'][0]['id'], job)
+
+    def test_equal_priority_dispatch_uses_fifo_not_direction(self):
+        self.data['slots'] = [dict(id='A-01', occupied=True, pallet='P-001'),
+            dict(id='B-01', occupied=True, pallet='P-002'),
+            dict(id='OUTBOUND-01', kind='outbound', occupied=False, pallet=''),
+            dict(id='C-01', occupied=False, pallet='')]
+        self.data['simulation'] = {'fleet': [dict(id=3, loaded='', available_for_auto_job=True)]}
+        self.c.sync(copy.deepcopy(self.data))
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id,priority,transport_started,dispatch_order) VALUES('previous','P-000','A-02','OUTBOUND-02','completed',1,1,'auto',3,1,1,1)")
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id,priority) VALUES('first','P-001','A-01','OUTBOUND-01','queued',2,2,'auto',3,1)")
+        self.c.db.execute("INSERT INTO jobs(id,pallet,source,destination,status,created,updated,mode,vehicle_id,priority) VALUES('second','P-002','B-01','C-01','queued',3,3,'auto',3,1)")
+        self.c.db.commit()
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['auto_jobs'][0]['id'], 'first')
+
+    def test_queued_outbound_delete_is_atomic_and_preserves_cargo(self):
+        self.auto_fixture()
+        self.data['slots'].append(dict(id='OUTBOUND-01', kind='outbound', occupied=False, pallet=''))
+        self.c.sync(copy.deepcopy(self.data))
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'OUTBOUND-01', 'vehicle_id': 2})['id']
+        self.c.discard_queued_outbound(job)
+        row = self.c.db.execute('SELECT status,archived FROM jobs WHERE id=?', (job,)).fetchone()
+        self.assertEqual((row['status'], row['archived']), ('cancelled', 1))
+        self.assertEqual(self.data['slots'][1]['pallet'], 'P-001')
+        with self.assertRaises(ValueError): self.c.discard_queued_outbound(job)
+
+    def test_discard_rejects_dispatched_outbound(self):
+        self.auto_fixture()
+        self.data['slots'].append(dict(id='OUTBOUND-01', kind='outbound', occupied=False, pallet=''))
+        self.c.sync(copy.deepcopy(self.data))
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'OUTBOUND-01', 'vehicle_id': 2})['id']
+        self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.discard_queued_outbound(job)
 
     def test_auto_rack_job_dispatch_and_verified_completion(self):
         self.auto_fixture()
@@ -418,6 +507,42 @@ class TransportTests(unittest.TestCase):
         self.data['slots'][1].update(occupied=False, pallet='')
         self.assertIn(job, self.c.sync(copy.deepcopy(self.data))['auto_ack'])
         self.assertEqual(self.c.rows()[0]['status'], 'completed')
+
+    def test_retry_failed_unloaded_job_keeps_cargo_and_destination(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})['id']
+        self.c.sync(copy.deepcopy(self.data))
+        self.data['auto_reports'] = [dict(id=job, status='failed', message='navigation stopped')]
+        self.c.sync(copy.deepcopy(self.data))
+        self.data.pop('auto_reports')
+        result = self.c.retry_failed_job(job)
+        self.assertEqual(result['action'], 'retry_pickup')
+        self.assertNotIn(2, self.c.vehicle_resets)
+        retried = next(j for j in self.c.sync(copy.deepcopy(self.data))['auto_jobs'] if j['id'] == result['id'])
+        self.assertEqual((retried['pallet'], retried['source'], retried['destination'], retried['vehicle_id']),
+                         ('P-001', 'A-01', 'D-20', 2))
+
+    def test_retry_failed_loaded_job_preserves_transport(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})['id']
+        self.c.sync(copy.deepcopy(self.data))
+        self.data['auto_reports'] = [dict(id=job, status='failed', message='navigation stopped')]
+        self.data['simulation']['fleet'][1]['loaded'] = 'P-001'
+        self.c.sync(copy.deepcopy(self.data))
+        self.data.pop('auto_reports')
+        result = self.c.retry_failed_job(job)
+        self.assertEqual(result['action'], 'retry_loaded')
+        self.assertEqual(self.c.sync(copy.deepcopy(self.data))['auto_jobs'][0]['status'], 'resuming_loaded')
+        self.assertNotIn(2, self.c.vehicle_resets)
+
+    def test_retry_refuses_missing_pallet(self):
+        self.auto_fixture()
+        job = self.c.create_auto({'source': 'A-01', 'destination': 'D-20', 'vehicle_id': 2})['id']
+        self.c.sync(copy.deepcopy(self.data))
+        self.data['auto_reports'] = [dict(id=job, status='failed')]
+        self.data['slots'][1].update(occupied=False, pallet='')
+        self.c.sync(copy.deepcopy(self.data))
+        with self.assertRaises(ValueError): self.c.retry_failed_job(job)
 
     def test_auto_rack_job_rejects_false_completion_and_duplicate_vehicle(self):
         self.auto_fixture()

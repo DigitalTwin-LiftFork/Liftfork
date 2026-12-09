@@ -51,6 +51,8 @@ private:
     bool IsFloorBayBlocked(const FVector& Position, const AActor* Ignored = nullptr) const;
     void ApplyInbound(const TSharedPtr<FJsonObject>& Command);
     FString LastInboundCommand, InboundStatus, InboundMessage;
+    FString InboundCancelAck;
+    TSet<FString> CancelledInboundCommands;
     FString JobDestination;
     struct FAutoTransportJob
     {
@@ -60,12 +62,14 @@ private:
         float StageStarted = 0.f;
 		float NextPickupRouteAttempt = 0.f;
 		float MissingSupportSince = -1.f;
+		int32 LoadedNavigationRetries = 0;
         bool bStartedPickup = false, bStartedDrop = false, bTerminal = false, bPaused = false;
     };
     TMap<FString, FAutoTransportJob> AutoJobs;
     void UpdateAutoJobs();
     void ApplyAutoJobs(const TSharedPtr<FJsonObject>& Response);
     FString LastFleetCountCommand, FleetCountAck, FleetCountMessage;
+    FString VehicleResetAck;
     FString LastControlCommand, ControlAck;
 	void UpdateChargingStations();
 	int32 ChargingBay = 1;

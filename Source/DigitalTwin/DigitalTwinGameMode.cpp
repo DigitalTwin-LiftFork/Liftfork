@@ -28,7 +28,7 @@ void ADigitalTwinGameMode::BeginPlay()
 		FActorSpawnParameters SpawnParams;
 		SpawnParams.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
 		FleetManager = GetWorld()->SpawnActor<AForkliftFleetManager>(AForkliftFleetManager::StaticClass(), FVector::ZeroVector, FRotator::ZeroRotator, SpawnParams);
-		if (IsValid(FleetManager)) FleetManager->RegisterForklift(Lead);
+		if (IsValid(FleetManager)) { FleetManager->RegisterForklift(Lead); FleetManager->InitializeParking(Lead); }
 	}
 	// The merged Factory map predates the traffic-safety actors. Build the
 	// marked zones during play without overwriting the user's open level.

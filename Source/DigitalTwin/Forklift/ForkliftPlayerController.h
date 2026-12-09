@@ -26,6 +26,9 @@ public:
 	void ToggleSelectionMap();
 	bool ZoomSelectionMap(float WheelDelta);
 private:
+	void PreviousForkliftView();
+	void NextForkliftView();
+	void CycleForkliftView(int32 Direction);
 	void ClickAutoPickupButton();
 	void ReleaseSelectionMapPointer();
 	void SelectSelectionMapAt(const FVector2D& MousePosition, int32 ViewX, int32 ViewY);
