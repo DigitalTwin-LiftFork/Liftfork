@@ -98,10 +98,9 @@ class Coordinator:
 
     @classmethod
     def active_traffic_zones(cls, job):
-        # Reserve the area actually being serviced, rather than blocking both
-        # the source and destination for the entire trip.
-        slot = job['source'] if job['status'] in {'assigned', 'picking', 'preparing_outbound'} else job['destination']
-        return cls.traffic_zones(slot, slot)
+        # Hold both ends until unloading/withdrawal finishes. Another truck
+        # must not enter the same rack approach before the next status sync.
+        return cls.traffic_zones(job['source'], job['destination'])
 
     def state(self):
         with self.lock:
@@ -645,9 +644,9 @@ class Coordinator:
                                            (not j['deferred'] or j['created'] < row['created']) for j in self.rows()):
                     wait_for(row, '같은 차량의 우선 작업 완료 대기')
                     continue
-                job_zones = self.traffic_zones(row['source'], row['source'])
+                job_zones = self.traffic_zones(row['source'], row['destination'])
                 if job_zones & occupied_zones:
-                    wait_for(row, '출발 작업 구역 사용 중: 구역이 비면 자동 배차')
+                    wait_for(row, '출발 또는 목적지 작업 구역 사용 중: 통로가 비면 자동 배차')
                     continue
                 vehicle_id = row['vehicle_id']
                 if vehicle_id == 0:

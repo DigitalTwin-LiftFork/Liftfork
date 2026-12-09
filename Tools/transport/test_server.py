@@ -459,6 +459,22 @@ class TransportTests(unittest.TestCase):
         job = self.c.create_auto({'source': 'A-01', 'destination': 'OUTBOUND-01', 'vehicle_id': 3})['id']
         self.assertEqual(self.c.sync(copy.deepcopy(self.data))['auto_jobs'][0]['id'], job)
 
+    def test_two_vehicles_wait_when_destinations_share_rack_aisle(self):
+        self.data['slots'] = [
+            dict(id='INBOUND-01-01', kind='inbound', occupied=True, pallet='P-001'),
+            dict(id='INBOUND-02-01', kind='inbound', occupied=True, pallet='P-002'),
+            dict(id='A-01', occupied=False, pallet=''),
+            dict(id='A-02', occupied=False, pallet='')]
+        self.data['simulation'] = {'fleet': [dict(id=n, loaded='', available_for_auto_job=True) for n in (1, 2)]}
+        self.c.sync(copy.deepcopy(self.data))
+        first = self.c.create_auto({'source': 'INBOUND-01-01', 'destination': 'A-01', 'vehicle_id': 1})['id']
+        second = self.c.create_auto({'source': 'INBOUND-02-01', 'destination': 'A-02', 'vehicle_id': 2})['id']
+        assigned = self.c.sync(copy.deepcopy(self.data))['auto_jobs']
+        self.assertEqual([job['id'] for job in assigned], [first])
+        waiting = next(job for job in self.c.rows() if job['id'] == second)
+        self.assertEqual(waiting['status'], 'queued')
+        self.assertIn('목적지 작업 구역 사용 중', waiting['message'])
+
     def test_equal_priority_dispatch_uses_fifo_not_direction(self):
         self.data['slots'] = [dict(id='A-01', occupied=True, pallet='P-001'),
             dict(id='B-01', occupied=True, pallet='P-002'),

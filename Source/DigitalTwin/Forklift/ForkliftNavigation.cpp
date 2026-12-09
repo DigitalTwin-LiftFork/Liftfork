@@ -247,7 +247,8 @@ void AAutomatedForklift::UpdateTransportAutomation(float Dt)
   }
   // The former 20 cm/s reverse could time out after 15 seconds while load
   // safety reduced actual speed, then the planner repeatedly stopped/retried.
-  DriveInput = -35.f / FMath::Max(1.f, Motion.ReverseSpeedCmPerSec);
+  const float ReverseSpeed = bNavigationEscapeBackOut && bIsLoaded && TransportBackOutTargetCm <= 160.f ? 45.f : 35.f;
+  DriveInput = -ReverseSpeed / FMath::Max(1.f, Motion.ReverseSpeedCmPerSec);
   NavigationStatus = FString::Printf(TEXT("%s: 저속 후진 %.0f/%.0fcm"), bNavigationEscapeBackOut ? TEXT("충돌 회피") : TEXT("팔레트 하역"), BackedCm, TransportBackOutTargetCm);
  }
 }
@@ -694,10 +695,11 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 		const FVector Lateral(-ApproachForward.Y, ApproachForward.X, 0.f);
 		const float LateralError = FVector::DotProduct(GetActorLocation() - RackApproach.WorldPosition, Lateral);
 		const float HeadingError = FMath::Abs(FMath::FindDeltaAngleDegrees(GetActorRotation().Yaw, RackApproach.Heading * 180.f / PI));
-		if (FMath::Abs(LateralError) > 350.f || HeadingError > 45.f)
+		// Establish the centreline while there is still turning room in the aisle.
+		if (FMath::Abs(LateralError) > 120.f || HeadingError > 12.f)
 		{
 			const float LateralSide = LateralError >= 0.f ? 1.f : -1.f;
-			const float AisleOffset = FMath::Clamp(FMath::Abs(LateralError) * .5f, 500.f, 1000.f);
+			const float AisleOffset = FMath::Clamp(FMath::Abs(LateralError) * .5f, 250.f, 750.f);
 			const FVector PrestageWorld = RackApproach.WorldPosition - ApproachForward * 250.f + Lateral * LateralSide * AisleOffset;
 			const float MapToWorldYaw = FMath::DegreesToRadians(GetActorRotation().Yaw) - Slam->GetPredictedYaw();
 			const FVector PrestageDelta = PrestageWorld - RackApproach.WorldPosition;
@@ -719,9 +721,13 @@ void AAutomatedForklift::GoToStation(int32 Index, int32 Slot, bool bResumingPend
 		TransportPhase == ETransportPhase::None &&
 		TryNavigationBackOut(TEXT("적재 직후 직선 후진으로 회전 공간 확보")))
 	{
-		TransportBackOutTargetCm = 220.f;
+		const bool bInboundLoad = SupportedLoadActors.ContainsByPredicate([](const TWeakObjectPtr<AActor>& Actor)
+		{
+			return Actor.IsValid() && Actor->ActorHasTag(TEXT("TransportInbound"));
+		});
+		TransportBackOutTargetCm = bInboundLoad ? 160.f : 220.f;
 		NavigationEscapeAttempts = FMath::Max(0, NavigationEscapeAttempts - 1);
-		NavigationStatus = TEXT("적재 후 직선 후진: 회전 공간 확보 중");
+		NavigationStatus = FString::Printf(TEXT("적재 후 직선 후진: 회전 공간 확보 %.0fcm"), TransportBackOutTargetCm);
 	}
 	// A loaded player delivery to D-20 reserves that slot and dispatches the
 	// separate patrol forklifts to other stocked slots.
@@ -817,9 +823,13 @@ bool AAutomatedForklift::SetNavigationGoalInMap(FVector2D Goal, int32 StationInd
 			FVector::Dist2D(GetActorLocation(), AutoInsertionStartLocation) < 300.f &&
 			TryNavigationBackOut(TEXT("적재 직후 경로 확보")))
 		{
-			TransportBackOutTargetCm = 220.f;
+			const bool bInboundLoad = SupportedLoadActors.ContainsByPredicate([](const TWeakObjectPtr<AActor>& Actor)
+			{
+				return Actor.IsValid() && Actor->ActorHasTag(TEXT("TransportInbound"));
+			});
+			TransportBackOutTargetCm = bInboundLoad ? 160.f : 220.f;
 			NavigationEscapeAttempts = 0;
-			NavigationStatus = TEXT("적재 후 후진: 경로 확보 후 재계산");
+			NavigationStatus = FString::Printf(TEXT("적재 후 %.0fcm 후진: 경로 확보 후 재계산"), TransportBackOutTargetCm);
 			return true;
 		}
 		bNavigationActive = false;
